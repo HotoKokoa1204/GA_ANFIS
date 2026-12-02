@@ -10,10 +10,9 @@ use sim::{generate_training_tracks, Track};
 
 use crate::checkpoint::{CheckpointError, WeightCheckpoint};
 use crate::engine::{AnfisRepair, GaConfig, GenerationStats, NoopRepair};
-use crate::stage1::{evolve_stage1_racer_on_tracks_with_progress, Stage1Config};
+use crate::stage1::{evolve_stage1_racer_on_tracks_seeded, Stage1Config};
 use crate::stage2::{
-    evolve_stage2_anfis_blocker_with_progress, evolve_stage2_mlp_blocker_with_progress,
-    Stage2Config,
+    evolve_stage2_anfis_blocker_seeded, evolve_stage2_mlp_blocker_seeded, Stage2Config,
 };
 
 /// Per-generation progress snapshot emitted during Stage 1 and Stage 2 training.
@@ -46,6 +45,8 @@ pub struct TrainingConfig {
     pub stage2: Stage2Config,
     pub seeds: Vec<u64>,
     pub models: ModelSelection,
+    pub resume_anfis: Option<WeightCheckpoint>,
+    pub resume_mlp: Option<WeightCheckpoint>,
 }
 
 impl Default for TrainingConfig {
@@ -57,6 +58,8 @@ impl Default for TrainingConfig {
             stage2: Stage2Config::default(),
             seeds: DEFAULT_SEEDS.to_vec(),
             models: ModelSelection::Both,
+            resume_anfis: None,
+            resume_mlp: None,
         }
     }
 }
@@ -70,6 +73,8 @@ pub struct SeedRunResult {
     pub stage1_evaluations: usize,
     pub stage2_fitness: f64,
     pub stage2_evaluations: usize,
+    pub stage1_history: Vec<GenerationStats>,
+    pub stage2_history: Vec<GenerationStats>,
     pub stage1_checkpoint: WeightCheckpoint,
     pub checkpoint: WeightCheckpoint,
 }
@@ -91,8 +96,8 @@ impl TrainingBundle {
         best_run(&self.mlp_runs)
     }
 
-    /// Saves all per-seed and best [`WeightCheckpoint`] files, `vector_params.json`, and
-    /// `manifest.json` into `out_dir` for consumption by `experiments` and `export`.
+    /// Saves all per-seed and best [`WeightCheckpoint`] files, `vector_params.json`,
+    /// `convergence_history.csv`, and `manifest.json` into `out_dir`.
     pub fn save_to_dir(&self, out_dir: impl AsRef<Path>) -> Result<(), CheckpointError> {
         let dir = out_dir.as_ref();
         fs::create_dir_all(dir)?;
@@ -101,9 +106,22 @@ impl TrainingBundle {
         save_model_runs(&self.anfis_runs, &dir.join("ga-anfis"))?;
         save_model_runs(&self.mlp_runs, &dir.join("ga-mlp"))?;
 
+        fs::write(dir.join("convergence_history.csv"), self.convergence_history_csv())?;
         let manifest = self.manifest_json();
         fs::write(dir.join("manifest.json"), manifest)?;
         Ok(())
+    }
+
+    /// Renders per-generation Stage 1 + Stage 2 convergence history across all completed runs as CSV.
+    pub fn convergence_history_csv(&self) -> String {
+        let mut out = String::from(
+            "model,seed,stage,generation,evaluations,best_fitness,mean_fitness,worst_fitness\n",
+        );
+        for run in self.anfis_runs.iter().chain(self.mlp_runs.iter()) {
+            write_stage_history(&mut out, &run.model, run.seed, "stage1", &run.stage1_history);
+            write_stage_history(&mut out, &run.model, run.seed, "stage2", &run.stage2_history);
+        }
+        out
     }
 
     fn manifest_json(&self) -> String {
@@ -183,6 +201,33 @@ pub fn run_anfis_pipeline(
     run_anfis_pipeline_with_progress(tracks, tuned_vector_params, config, seed, |_| {})
 }
 
+fn write_stage_history(
+    out: &mut String,
+    model: &str,
+    seed: u64,
+    stage: &str,
+    history: &[GenerationStats],
+) {
+    for h in history {
+        let _ = writeln!(
+            out,
+            "{model},{seed},{stage},{},{},{:.6},{:.6},{:.6}",
+            h.generation, h.evaluations, h.best_fitness, h.mean_fitness, h.worst_fitness
+        );
+    }
+}
+
+fn resume_seeds(ckpt: Option<&WeightCheckpoint>) -> (Vec<Vec<f64>>, Vec<Vec<f64>>) {
+    match ckpt {
+        Some(c) => {
+            let s1 = vec![c.racer_genes.clone()];
+            let s2 = c.blocker_genes.as_ref().map_or_else(Vec::new, |b| vec![b.clone()]);
+            (s1, s2)
+        }
+        None => (Vec::new(), Vec::new()),
+    }
+}
+
 /// Runs deterministic Stage 1 + Stage 2 GA-ANFIS evolution for a single `seed` while reporting
 /// per-generation progress.
 pub fn run_anfis_pipeline_with_progress<P>(
@@ -195,16 +240,18 @@ pub fn run_anfis_pipeline_with_progress<P>(
 where
     P: FnMut(StageProgress<'_>),
 {
+    let (s1_seeds, s2_seeds) = resume_seeds(config.resume_anfis.as_ref());
     let s1_ga = GaConfig {
         seed,
         ..config.stage1_ga.clone()
     };
     let s1_gen = s1_ga.generations;
-    let s1_res = evolve_stage1_racer_on_tracks_with_progress(
+    let s1_res = evolve_stage1_racer_on_tracks_seeded(
         tracks.to_vec(),
         s1_ga,
         config.stage1.clone(),
         RoleAnfis::RACER_GENE_COUNT,
+        &s1_seeds,
         &AnfisRepair::racer(),
         AnfisController::from_racer_genes,
         |stats, total_generations| {
@@ -226,12 +273,13 @@ where
         ..config.stage2_ga.clone()
     };
     let s2_gen = s2_ga.generations;
-    let s2_res = evolve_stage2_anfis_blocker_with_progress(
+    let s2_res = evolve_stage2_anfis_blocker_seeded(
         tracks.to_vec(),
         frozen_racer,
         tuned_vector_params,
         s2_ga,
         config.stage2.clone(),
+        &s2_seeds,
         |stats, total_generations| {
             on_progress(StageProgress {
                 model: "ga-anfis",
@@ -250,10 +298,12 @@ where
         s1_res.best_fitness,
         s1_res.total_evaluations,
         s1_res.best_genes,
+        s1_res.history,
         s2_gen,
         s2_res.best_fitness,
         s2_res.total_evaluations,
         s2_res.best_genes,
+        s2_res.history,
     )
 }
 
@@ -280,16 +330,18 @@ pub fn run_mlp_pipeline_with_progress<P>(
 where
     P: FnMut(StageProgress<'_>),
 {
+    let (s1_seeds, s2_seeds) = resume_seeds(config.resume_mlp.as_ref());
     let s1_ga = GaConfig {
         seed,
         ..config.stage1_ga.clone()
     };
     let s1_gen = s1_ga.generations;
-    let s1_res = evolve_stage1_racer_on_tracks_with_progress(
+    let s1_res = evolve_stage1_racer_on_tracks_seeded(
         tracks.to_vec(),
         s1_ga,
         config.stage1.clone(),
         MlpSpec::racer().gene_count(),
+        &s1_seeds,
         &NoopRepair,
         MlpController::from_racer_genes,
         |stats, total_generations| {
@@ -311,12 +363,13 @@ where
         ..config.stage2_ga.clone()
     };
     let s2_gen = s2_ga.generations;
-    let s2_res = evolve_stage2_mlp_blocker_with_progress(
+    let s2_res = evolve_stage2_mlp_blocker_seeded(
         tracks.to_vec(),
         frozen_racer,
         tuned_vector_params,
         s2_ga,
         config.stage2.clone(),
+        &s2_seeds,
         |stats, total_generations| {
             on_progress(StageProgress {
                 model: "ga-mlp",
@@ -335,10 +388,12 @@ where
         s1_res.best_fitness,
         s1_res.total_evaluations,
         s1_res.best_genes,
+        s1_res.history,
         s2_gen,
         s2_res.best_fitness,
         s2_res.total_evaluations,
         s2_res.best_genes,
+        s2_res.history,
     )
 }
 
@@ -450,6 +505,7 @@ where
             );
             bundle.anfis_runs.push(run);
             save_model_runs(&bundle.anfis_runs, &dir.join("ga-anfis"))?;
+            fs::write(dir.join("convergence_history.csv"), bundle.convergence_history_csv())?;
             fs::write(dir.join("manifest.json"), bundle.manifest_json())?;
         }
         if matches!(config.models, ModelSelection::Both | ModelSelection::MlpOnly) {
@@ -462,6 +518,7 @@ where
             );
             bundle.mlp_runs.push(run);
             save_model_runs(&bundle.mlp_runs, &dir.join("ga-mlp"))?;
+            fs::write(dir.join("convergence_history.csv"), bundle.convergence_history_csv())?;
             fs::write(dir.join("manifest.json"), bundle.manifest_json())?;
         }
     }
@@ -483,10 +540,12 @@ fn build_seed_result(
     s1_fitness: f64,
     s1_evals: usize,
     racer_genes: Vec<f64>,
+    stage1_history: Vec<GenerationStats>,
     s2_gen: usize,
     s2_fitness: f64,
     s2_evals: usize,
     blocker_genes: Vec<f64>,
+    stage2_history: Vec<GenerationStats>,
 ) -> SeedRunResult {
     let stage1_checkpoint = WeightCheckpoint {
         model: model.to_string(),
@@ -515,6 +574,8 @@ fn build_seed_result(
         stage1_evaluations: s1_evals,
         stage2_fitness: s2_fitness,
         stage2_evaluations: s2_evals,
+        stage1_history,
+        stage2_history,
         stage1_checkpoint,
         checkpoint,
     }

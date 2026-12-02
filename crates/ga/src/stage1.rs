@@ -264,8 +264,45 @@ where
     R: GeneRepair,
     P: FnMut(&GenerationStats, usize),
 {
+    evolve_stage1_racer_on_tracks_seeded(
+        tracks,
+        ga_config,
+        stage1_config,
+        gene_len,
+        &[],
+        repair,
+        build_controller,
+        on_generation,
+    )
+}
+
+/// Runs Stage 1 evolution on custom `tracks` starting from optional `seed_chromosomes` while
+/// reporting per-generation progress.
+#[allow(clippy::too_many_arguments)]
+pub fn evolve_stage1_racer_on_tracks_seeded<F, C, Err, R, P>(
+    tracks: Vec<Track>,
+    ga_config: GaConfig,
+    stage1_config: Stage1Config,
+    gene_len: usize,
+    seed_chromosomes: &[Vec<f64>],
+    repair: &R,
+    build_controller: F,
+    on_generation: P,
+) -> GaResult
+where
+    F: Fn(&[f64]) -> Result<C, Err> + Sync,
+    C: Controller,
+    R: GeneRepair,
+    P: FnMut(&GenerationStats, usize),
+{
     let evaluator = Stage1Evaluator::new(tracks, stage1_config, build_controller);
-    GaEngine::new(ga_config).run_with_progress(gene_len, &[], &evaluator, repair, on_generation)
+    GaEngine::new(ga_config).run_with_progress(
+        gene_len,
+        seed_chromosomes,
+        &evaluator,
+        repair,
+        on_generation,
+    )
 }
 
 /// Runs Stage 1 evolution across the 12 `sim::generate_training_tracks()` for any [`Controller`] family.

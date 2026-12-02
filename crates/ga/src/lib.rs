@@ -13,13 +13,15 @@ pub use engine::{
 };
 pub use stage1::{
     evaluate_solo_track, evolve_stage1_anfis_racer, evolve_stage1_racer,
-    evolve_stage1_racer_on_tracks, evolve_stage1_racer_on_tracks_with_progress,
-    AnfisRacerFactory, Stage1Config, Stage1Evaluator, Stage1Report, TrackEvalResult,
+    evolve_stage1_racer_on_tracks, evolve_stage1_racer_on_tracks_seeded,
+    evolve_stage1_racer_on_tracks_with_progress, AnfisRacerFactory, Stage1Config,
+    Stage1Evaluator, Stage1Report, TrackEvalResult,
 };
 pub use stage2::{
     build_mixed_opponent_pool, evaluate_2v2_match, evolve_stage2_anfis_blocker,
-    evolve_stage2_anfis_blocker_with_progress, evolve_stage2_blocker_on_tracks,
-    evolve_stage2_blocker_on_tracks_with_progress, evolve_stage2_mlp_blocker,
+    evolve_stage2_anfis_blocker_seeded, evolve_stage2_anfis_blocker_with_progress,
+    evolve_stage2_blocker_on_tracks, evolve_stage2_blocker_on_tracks_with_progress,
+    evolve_stage2_mlp_blocker, evolve_stage2_mlp_blocker_seeded,
     evolve_stage2_mlp_blocker_with_progress, AnfisBlockerAdapter, AnfisBlockerFactory,
     MatchEvalResult, MlpBlockerAdapter, MlpBlockerFactory, OpponentEntry, OpponentKind,
     Stage2Config, Stage2Evaluator, Stage2Report,

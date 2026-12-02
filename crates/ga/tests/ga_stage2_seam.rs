@@ -313,6 +313,7 @@ fn multi_seed_equal_budget_training_bundle_saves_and_reloads_anfis_and_mlp_check
         },
         seeds: vec![11, 22],
         models: ModelSelection::Both,
+        ..TrainingConfig::default()
     };
 
     let bundle_a = run_training_suite(&eval_tracks, &cfg);
@@ -554,6 +555,7 @@ fn incremental_training_saves_seed1_before_seed2_starts() {
         },
         seeds: vec![1, 2],
         models: ModelSelection::AnfisOnly,
+        ..TrainingConfig::default()
     };
 
     let mut saw_seed1_saved_before_seed2 = false;
@@ -575,7 +577,51 @@ fn incremental_training_saves_seed1_before_seed2_starts() {
     assert_eq!(bundle.anfis_runs.len(), 2);
     assert!(out_dir.join("ga-anfis/seed_2.json").exists());
     assert!(out_dir.join("ga-anfis/best.json").exists());
+    assert!(out_dir.join("convergence_history.csv").exists());
     assert!(out_dir.join("manifest.json").exists());
+
+    let hist_csv = std::fs::read_to_string(out_dir.join("convergence_history.csv")).unwrap();
+    let lines: Vec<&str> = hist_csv.lines().collect();
+    assert_eq!(
+        lines[0],
+        "model,seed,stage,generation,evaluations,best_fitness,mean_fitness,worst_fitness"
+    );
+    // 2 seeds * 2 stages * (gen 0 + gen 1) = 8 data rows
+    assert_eq!(lines.len(), 9);
+
+    // Resume from best.json via CLI (--resume): starts at least as strong and outputs valid checkpoint.
+    let resumed_dir = out_dir.join("resumed");
+    let bin = env!("CARGO_BIN_EXE_ga");
+    let prev_best = WeightCheckpoint::load_from_path(out_dir.join("ga-anfis/best.json")).unwrap();
+    let resume_out = std::process::Command::new(bin)
+        .args([
+            "--pop",
+            "2",
+            "--gens",
+            "1",
+            "--seeds",
+            "99",
+            "--tracks",
+            "1",
+            "--max-turns",
+            "50",
+            "--resume",
+        ])
+        .arg(out_dir.join("ga-anfis/best.json"))
+        .arg("--out-dir")
+        .arg(&resumed_dir)
+        .output()
+        .expect("run ga --resume");
+    assert!(
+        resume_out.status.success(),
+        "ga --resume failed: {}",
+        String::from_utf8_lossy(&resume_out.stderr)
+    );
+    let resumed_s1 = WeightCheckpoint::load_from_path(resumed_dir.join("ga-anfis/stage1_seed_99.json")).unwrap();
+    let prev_s1 = WeightCheckpoint::load_from_path(out_dir.join(format!("ga-anfis/stage1_seed_{}.json", prev_best.seed))).unwrap();
+    assert!(resumed_s1.fitness <= prev_s1.fitness + 1e-6);
+    assert!(resumed_dir.join("ga-anfis/best.json").exists());
+    assert!(resumed_dir.join("convergence_history.csv").exists());
 
     let _ = std::fs::remove_dir_all(&out_dir);
 }

@@ -6,7 +6,7 @@ use std::time::Instant;
 
 use ga::{
     run_training_suite_to_dir, GaConfig, ModelSelection, Stage1Config, Stage2Config,
-    StageProgress, TrainingConfig, DEFAULT_SEEDS,
+    StageProgress, TrainingConfig, WeightCheckpoint, DEFAULT_SEEDS,
 };
 use sim::generate_training_tracks;
 
@@ -21,6 +21,8 @@ struct CliOptions {
     tracks: usize,
     max_turns: usize,
     models: ModelSelection,
+    models_explicit: bool,
+    resume: Option<PathBuf>,
     out_dir: PathBuf,
     help: bool,
 }
@@ -38,6 +40,8 @@ impl Default for CliOptions {
             tracks: 12,
             max_turns: 600,
             models: ModelSelection::Both,
+            models_explicit: false,
+            resume: None,
             out_dir: PathBuf::from("artifacts/weights"),
             help: false,
         }
@@ -62,6 +66,7 @@ fn print_usage() {
          \t--tracks <N>       Number of training tracks from 1..=12 (default: 12)\n\
          \t--max-turns <N>    Max turns per solo/2v2 match (default: 600)\n\
          \t--model <MODE>     Models to train: both | anfis | mlp (default: both)\n\
+         \t--resume <PATH>    Warm-start Stage 1 & Stage 2 from a saved WeightCheckpoint JSON\n\
          \t--out-dir <DIR>    Output directory for checkpoints (default: artifacts/weights)\n\
          \t-h, --help         Show this help message"
     );
@@ -141,6 +146,13 @@ where
                     "mlp" => ModelSelection::MlpOnly,
                     other => return Err(format!("invalid --model '{other}' (expected both|anfis|mlp)")),
                 };
+                opts.models_explicit = true;
+            }
+            "--resume" => {
+                let raw = iter
+                    .next()
+                    .ok_or_else(|| "missing value for --resume".to_string())?;
+                opts.resume = Some(PathBuf::from(raw));
             }
             "--out-dir" => {
                 let raw = iter
@@ -178,6 +190,41 @@ fn run_cli() -> Result<(), String> {
     let s2_pop = opts.stage2_pop.unwrap_or(opts.pop);
     let s2_gens = opts.stage2_gens.unwrap_or(opts.gens);
 
+    let (models, resume_anfis, resume_mlp) = match &opts.resume {
+        Some(path) => {
+            let ckpt = WeightCheckpoint::load_from_path(path)
+                .map_err(|e| format!("failed to load --resume checkpoint '{}': {e}", path.display()))?;
+            match ckpt.model.as_str() {
+                "ga-anfis" => {
+                    let m = if opts.models_explicit {
+                        if opts.models == ModelSelection::MlpOnly {
+                            return Err("--resume checkpoint is 'ga-anfis' which conflicts with --model mlp".to_string());
+                        }
+                        opts.models
+                    } else {
+                        ModelSelection::AnfisOnly
+                    };
+                    (m, Some(ckpt), None)
+                }
+                "ga-mlp" => {
+                    let m = if opts.models_explicit {
+                        if opts.models == ModelSelection::AnfisOnly {
+                            return Err("--resume checkpoint is 'ga-mlp' which conflicts with --model anfis".to_string());
+                        }
+                        opts.models
+                    } else {
+                        ModelSelection::MlpOnly
+                    };
+                    (m, None, Some(ckpt))
+                }
+                other => {
+                    return Err(format!("unsupported model '{other}' in --resume checkpoint"));
+                }
+            }
+        }
+        None => (opts.models, None, None),
+    };
+
     let config = TrainingConfig {
         stage1_ga: GaConfig {
             population_size: s1_pop,
@@ -198,7 +245,9 @@ fn run_cli() -> Result<(), String> {
             ..Stage2Config::default()
         },
         seeds: opts.seeds,
-        models: opts.models,
+        models,
+        resume_anfis,
+        resume_mlp,
     };
 
     let all_tracks = generate_training_tracks();

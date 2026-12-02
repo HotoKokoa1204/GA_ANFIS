@@ -697,12 +697,36 @@ pub fn evolve_stage2_anfis_blocker_with_progress<P>(
 where
     P: FnMut(&GenerationStats, usize),
 {
+    evolve_stage2_anfis_blocker_seeded(
+        tracks,
+        frozen_racer,
+        tuned_vector_params,
+        ga_config,
+        stage2_config,
+        &[],
+        on_generation,
+    )
+}
+
+/// Runs Stage 2 GA-ANFIS Blocker evolution starting from optional `seed_chromosomes`.
+pub fn evolve_stage2_anfis_blocker_seeded<P>(
+    tracks: Vec<Track>,
+    frozen_racer: AnfisController,
+    tuned_vector_params: VectorHeuristicParams,
+    ga_config: GaConfig,
+    stage2_config: Stage2Config,
+    seed_chromosomes: &[Vec<f64>],
+    on_generation: P,
+) -> GaResult
+where
+    P: FnMut(&GenerationStats, usize),
+{
     let repair = AnfisRepair::blocker();
     let evaluator =
         Stage2Evaluator::anfis_blocker(tracks, frozen_racer, tuned_vector_params, stage2_config);
     GaEngine::new(ga_config).run_with_progress(
         RoleAnfis::BLOCKER_GENE_COUNT,
-        &[],
+        seed_chromosomes,
         &evaluator,
         &repair,
         on_generation,
@@ -740,11 +764,35 @@ pub fn evolve_stage2_mlp_blocker_with_progress<P>(
 where
     P: FnMut(&GenerationStats, usize),
 {
+    evolve_stage2_mlp_blocker_seeded(
+        tracks,
+        frozen_racer,
+        tuned_vector_params,
+        ga_config,
+        stage2_config,
+        &[],
+        on_generation,
+    )
+}
+
+/// Runs Stage 2 GA-MLP Blocker evolution starting from optional `seed_chromosomes`.
+pub fn evolve_stage2_mlp_blocker_seeded<P>(
+    tracks: Vec<Track>,
+    frozen_racer: MlpController,
+    tuned_vector_params: VectorHeuristicParams,
+    ga_config: GaConfig,
+    stage2_config: Stage2Config,
+    seed_chromosomes: &[Vec<f64>],
+    on_generation: P,
+) -> GaResult
+where
+    P: FnMut(&GenerationStats, usize),
+{
     let evaluator =
         Stage2Evaluator::mlp_blocker(tracks, frozen_racer, tuned_vector_params, stage2_config);
     GaEngine::new(ga_config).run_with_progress(
         MlpSpec::blocker().gene_count(),
-        &[],
+        seed_chromosomes,
         &evaluator,
         &NoopRepair,
         on_generation,

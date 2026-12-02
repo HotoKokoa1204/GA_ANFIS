@@ -1,5 +1,6 @@
 use sim::{
-    generate_track, generate_training_tracks, generate_unseen_tracks, ARENA_HEIGHT, ARENA_WIDTH,
+    generate_augmented_training_tracks, generate_tight_hairpin_tracks, generate_track,
+    generate_training_tracks, generate_unseen_tracks, ARENA_HEIGHT, ARENA_WIDTH,
     CHECKPOINT_RADIUS, DEFAULT_LAPS, MatchConfig, SimState, Xorshift64,
 };
 
@@ -104,4 +105,36 @@ fn assert_track_geometry_valid(track: &sim::Track) {
             }
         }
     }
+}
+
+#[test]
+fn tight_hairpin_and_augmented_tracks_preserve_baseline_12_and_add_close_reversals() {
+    let base = generate_training_tracks();
+    let hairpins = generate_tight_hairpin_tracks();
+    let augmented = generate_augmented_training_tracks();
+
+    assert_eq!(hairpins.len(), 4);
+    assert_eq!(augmented.len(), 16);
+    assert_eq!(&augmented[..12], &base[..]);
+
+    let mut min_pair_dist = f64::INFINITY;
+    for track in &hairpins {
+        assert_eq!(track.laps, DEFAULT_LAPS);
+        assert_eq!(track.checkpoints.len(), 4);
+        for (i, cp) in track.checkpoints.iter().enumerate() {
+            assert!(cp.x >= 1500.0 && cp.x <= ARENA_WIDTH - 1500.0);
+            assert!(cp.y >= 1500.0 && cp.y <= ARENA_HEIGHT - 1500.0);
+            for (j, other) in track.checkpoints.iter().enumerate() {
+                if i != j {
+                    let d = cp.dist(*other);
+                    assert!(d >= 1400.0, "tight hairpin checkpoints overlap/too close: {d}");
+                    min_pair_dist = min_pair_dist.min(d);
+                }
+            }
+        }
+    }
+    assert!(
+        min_pair_dist < 2000.0,
+        "tight hairpin tracks must include close-range < 2000 spacing, min={min_pair_dist}"
+    );
 }

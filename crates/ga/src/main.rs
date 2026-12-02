@@ -5,10 +5,10 @@ use std::process;
 use std::time::Instant;
 
 use ga::{
-    run_training_suite_to_dir, GaConfig, ModelSelection, Stage1Config, Stage2Config,
+    run_training_suite_to_dir, GaConfig, ModelSelection, MutationKind, Stage1Config, Stage2Config,
     StageProgress, TrainingConfig, WeightCheckpoint, DEFAULT_SEEDS,
 };
-use sim::generate_training_tracks;
+use sim::{generate_augmented_training_tracks, generate_training_tracks};
 
 struct CliOptions {
     pop: usize,
@@ -18,11 +18,16 @@ struct CliOptions {
     stage2_pop: Option<usize>,
     stage2_gens: Option<usize>,
     seeds: Vec<u64>,
-    tracks: usize,
+    tracks: Option<usize>,
     max_turns: usize,
     models: ModelSelection,
     models_explicit: bool,
     fuzzy_prior: bool,
+    tight_hairpins: bool,
+    blind_lap1: bool,
+    eta_start: f64,
+    eta_end: f64,
+    stagnation: usize,
     resume: Option<PathBuf>,
     out_dir: PathBuf,
     help: bool,
@@ -38,11 +43,16 @@ impl Default for CliOptions {
             stage2_pop: None,
             stage2_gens: None,
             seeds: DEFAULT_SEEDS.to_vec(),
-            tracks: 12,
+            tracks: None,
             max_turns: 600,
             models: ModelSelection::Both,
             models_explicit: false,
             fuzzy_prior: false,
+            tight_hairpins: false,
+            blind_lap1: false,
+            eta_start: 10.0,
+            eta_end: 100.0,
+            stagnation: 25,
             resume: None,
             out_dir: PathBuf::from("artifacts/weights"),
             help: false,
@@ -65,10 +75,15 @@ fn print_usage() {
          \t--stage2-pop <N>   Override Stage 2 population size\n\
          \t--stage2-gens <N>  Override Stage 2 generations\n\
          \t--seeds <SPEC>     Seed count (e.g. 5 -> 1..=5) or comma-separated list (e.g. 1,2,3,4,5)\n\
-         \t--tracks <N>       Number of training tracks from 1..=12 (default: 12)\n\
+         \t--tracks <N>       Number of training tracks (default: 12, or 16 with --tight-hairpins)\n\
          \t--max-turns <N>    Max turns per solo/2v2 match (default: 600)\n\
          \t--model <MODE>     Models to train: both | anfis | mlp (default: both)\n\
-         \t--fuzzy-prior      Seed Gen 0 with a physically valid ANFIS fuzzy rule prior\n\
+         \t--fuzzy-prior      Warm-start ~18% of Gen 0 with ANFIS fuzzy rule prior + variants\n\
+         \t--tight-hairpins   Append 4 close-range hairpin tracks (16 total) to training set\n\
+         \t--blind-lap1       Hide cp2 (theta_next = 0) on Lap 1 (Wood-Silver 1v1 training only)\n\
+         \t--eta-start <F>    Initial polynomial mutation eta for annealing (default: 10.0)\n\
+         \t--eta-end <F>      Final polynomial mutation eta for annealing (default: 100.0)\n\
+         \t--stagnation <N>   Generations before in-place stagnation recovery (0=off, default: 25)\n\
          \t--resume <PATH>    Warm-start Stage 1 & Stage 2 from a saved WeightCheckpoint JSON\n\
          \t--out-dir <DIR>    Output directory for checkpoints (default: artifacts/weights)\n\
          \t-h, --help         Show this help message"
@@ -79,6 +94,17 @@ fn parse_usize_arg(flag: &str, val: Option<String>) -> Result<usize, String> {
     let raw = val.ok_or_else(|| format!("missing value for {flag}"))?;
     raw.parse::<usize>()
         .map_err(|e| format!("invalid integer for {flag} ('{raw}'): {e}"))
+}
+
+fn parse_f64_arg(flag: &str, val: Option<String>) -> Result<f64, String> {
+    let raw = val.ok_or_else(|| format!("missing value for {flag}"))?;
+    let v = raw
+        .parse::<f64>()
+        .map_err(|e| format!("invalid float for {flag} ('{raw}'): {e}"))?;
+    if !v.is_finite() || v <= 0.0 {
+        return Err(format!("{flag} must be finite and > 0, got '{raw}'"));
+    }
+    Ok(v)
 }
 
 fn parse_seeds_arg(raw: &str) -> Result<Vec<u64>, String> {
@@ -131,7 +157,7 @@ where
             "--stage2-gens" => {
                 opts.stage2_gens = Some(parse_usize_arg("--stage2-gens", iter.next())?)
             }
-            "--tracks" => opts.tracks = parse_usize_arg("--tracks", iter.next())?,
+            "--tracks" => opts.tracks = Some(parse_usize_arg("--tracks", iter.next())?),
             "--max-turns" => opts.max_turns = parse_usize_arg("--max-turns", iter.next())?,
             "--seeds" => {
                 let raw = iter
@@ -154,6 +180,15 @@ where
             "--fuzzy-prior" => {
                 opts.fuzzy_prior = true;
             }
+            "--tight-hairpins" => {
+                opts.tight_hairpins = true;
+            }
+            "--blind-lap1" => {
+                opts.blind_lap1 = true;
+            }
+            "--eta-start" => opts.eta_start = parse_f64_arg("--eta-start", iter.next())?,
+            "--eta-end" => opts.eta_end = parse_f64_arg("--eta-end", iter.next())?,
+            "--stagnation" => opts.stagnation = parse_usize_arg("--stagnation", iter.next())?,
             "--resume" => {
                 let raw = iter
                     .next()
@@ -175,8 +210,11 @@ where
     if s1_pop < 2 || s2_pop < 2 {
         return Err("population size must be at least 2".to_string());
     }
-    if opts.tracks == 0 || opts.tracks > 12 {
-        return Err("--tracks must be between 1 and 12".to_string());
+    let max_tracks = if opts.tight_hairpins { 16 } else { 12 };
+    if let Some(t) = opts.tracks {
+        if t == 0 || t > max_tracks {
+            return Err(format!("--tracks must be between 1 and {max_tracks}"));
+        }
     }
     if opts.max_turns == 0 {
         return Err("--max-turns must be at least 1".to_string());
@@ -231,19 +269,28 @@ fn run_cli() -> Result<(), String> {
         None => (opts.models, None, None),
     };
 
+    let mutation = MutationKind::AnnealedPolynomial {
+        eta_start: opts.eta_start,
+        eta_end: opts.eta_end,
+    };
     let config = TrainingConfig {
         stage1_ga: GaConfig {
             population_size: s1_pop,
             generations: s1_gens,
+            mutation,
+            stagnation_generations: opts.stagnation,
             ..GaConfig::default()
         },
         stage2_ga: GaConfig {
             population_size: s2_pop,
             generations: s2_gens,
+            mutation,
+            stagnation_generations: opts.stagnation,
             ..GaConfig::default()
         },
         stage1: Stage1Config {
             max_turns_per_track: opts.max_turns,
+            blind_lap1: opts.blind_lap1,
             ..Stage1Config::default()
         },
         stage2: Stage2Config {
@@ -257,17 +304,28 @@ fn run_cli() -> Result<(), String> {
         resume_mlp,
     };
 
-    let all_tracks = generate_training_tracks();
-    let tracks = &all_tracks[..opts.tracks];
+    let all_tracks = if opts.tight_hairpins {
+        generate_augmented_training_tracks()
+    } else {
+        generate_training_tracks()
+    };
+    let track_count = opts.tracks.unwrap_or(all_tracks.len());
+    let tracks = &all_tracks[..track_count];
 
     println!(
-        "Running equal-budget GA training: tracks={}, seeds={:?}, s1=({}x{}), s2=({}x{}), out={}",
+        "Running equal-budget GA training: tracks={}, seeds={:?}, s1=({}x{}), s2=({}x{}), hairpins={}, blind_lap1={}, prior={}, eta=({}->{}), stag={}, out={}",
         tracks.len(),
         config.seeds,
         s1_pop,
         s1_gens,
         s2_pop,
         s2_gens,
+        opts.tight_hairpins,
+        opts.blind_lap1,
+        opts.fuzzy_prior,
+        opts.eta_start,
+        opts.eta_end,
+        opts.stagnation,
         opts.out_dir.display()
     );
 

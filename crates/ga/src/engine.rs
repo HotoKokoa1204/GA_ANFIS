@@ -10,6 +10,73 @@ pub enum MutationKind {
     Polynomial { eta: f64 },
     /// Zero-mean Gaussian perturbation with standard deviation `sigma`, clamped to `[0, 1]`.
     Gaussian { sigma: f64 },
+    /// Geometric generation-annealed polynomial mutation from `eta_start` (coarse) to `eta_end` (fine).
+    AnnealedPolynomial { eta_start: f64, eta_end: f64 },
+    /// Geometric generation-annealed Gaussian mutation from `sigma_start` (coarse) to `sigma_end` (fine).
+    AnnealedGaussian { sigma_start: f64, sigma_end: f64 },
+}
+
+/// Computes the effective non-annealed mutation parameters for normalized progress `p = gen / max_gens`.
+pub fn effective_mutation(
+    kind: MutationKind,
+    generation: usize,
+    max_generations: usize,
+) -> MutationKind {
+    let p = if max_generations == 0 {
+        1.0
+    } else {
+        ((generation as f64) / (max_generations as f64)).clamp(0.0, 1.0)
+    };
+    match kind {
+        MutationKind::Polynomial { eta } => MutationKind::Polynomial { eta },
+        MutationKind::Gaussian { sigma } => MutationKind::Gaussian { sigma },
+        MutationKind::AnnealedPolynomial { eta_start, eta_end } => {
+            let s = eta_start.max(1e-6);
+            let e = eta_end.max(1e-6);
+            MutationKind::Polynomial {
+                eta: s * (e / s).powf(p),
+            }
+        }
+        MutationKind::AnnealedGaussian {
+            sigma_start,
+            sigma_end,
+        } => {
+            let s = sigma_start.max(1e-9);
+            let e = sigma_end.max(1e-9);
+            MutationKind::Gaussian {
+                sigma: s * (e / s).powf(p),
+            }
+        }
+    }
+}
+
+/// Exact in-place stagnation recovery slot counts summing strictly to `pop_size`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StagnationSlots {
+    pub elite: usize,
+    pub perturbed: usize,
+    pub random: usize,
+    pub crossover: usize,
+}
+
+/// Computes slot counts for stagnation recovery: `>= 1` elite (~5%), ~55% perturbed elites,
+/// ~20% random individuals, and ~20% crossover offspring (absorbing rounding remainder),
+/// guaranteeing `elite + perturbed + random + crossover == pop_size` for any `pop_size >= 2`.
+pub fn compute_stagnation_slots(pop_size: usize, elitism_fraction: f64) -> StagnationSlots {
+    let elite = ((pop_size as f64) * elitism_fraction.max(0.0))
+        .ceil()
+        .max(1.0) as usize;
+    let elite = elite.min(pop_size);
+    let rem = pop_size - elite;
+    let perturbed = ((pop_size as f64 * 0.55).round() as usize).min(rem);
+    let random = ((pop_size as f64 * 0.20).round() as usize).min(rem - perturbed);
+    let crossover = rem - perturbed - random;
+    StagnationSlots {
+        elite,
+        perturbed,
+        random,
+        crossover,
+    }
 }
 
 /// Hyperparameters for the multi-core parallel real-coded GA engine.
@@ -26,6 +93,14 @@ pub struct GaConfig {
     pub mutation: MutationKind,
     /// Fraction of top individuals preserved verbatim each generation (`0.05` = top 5%).
     pub elitism_fraction: f64,
+    /// Generations without improvement >= `stagnation_epsilon` before triggering in-place
+    /// stagnation recovery (`0` disables recovery).
+    pub stagnation_generations: usize,
+    /// Minimum fitness improvement (minimization: `prev_best - new_best >= epsilon`) required to
+    /// reset the stagnation counter.
+    pub stagnation_epsilon: f64,
+    /// Suppresses stagnation restarts when fewer than this many generations remain.
+    pub stagnation_tail_guard_gens: usize,
 }
 
 impl Default for GaConfig {
@@ -38,8 +113,14 @@ impl Default for GaConfig {
             crossover_rate: 0.9,
             sbx_eta: 15.0,
             mutation_rate: None,
-            mutation: MutationKind::Polynomial { eta: 20.0 },
+            mutation: MutationKind::AnnealedPolynomial {
+                eta_start: 10.0,
+                eta_end: 100.0,
+            },
             elitism_fraction: 0.05,
+            stagnation_generations: 25,
+            stagnation_epsilon: 1e-4,
+            stagnation_tail_guard_gens: 15,
         }
     }
 }
@@ -229,6 +310,8 @@ impl GaEngine {
         let mut best_idx = best_index(&fitnesses);
         let mut best_genes = population[best_idx].clone();
         let mut best_fitness = fitnesses[best_idx];
+        let mut gens_since_improvement = 0usize;
+        let mut stagnation_anchor = best_fitness;
 
         let elite_count = if self.config.elitism_fraction > 0.0 {
             ((pop_size as f64 * self.config.elitism_fraction).ceil() as usize)
@@ -246,30 +329,49 @@ impl GaEngine {
         for generation in 1..=self.config.generations {
             let ranked = rank_indices(&fitnesses);
             let mut next_pop = Vec::with_capacity(pop_size);
+            let active_mutation =
+                effective_mutation(self.config.mutation, generation, self.config.generations);
 
-            for &idx in ranked.iter().take(elite_count) {
-                next_pop.push(population[idx].clone());
-            }
+            let remaining_gens = self.config.generations - generation + 1;
+            let trigger_recovery = self.config.stagnation_generations > 0
+                && gens_since_improvement >= self.config.stagnation_generations
+                && remaining_gens >= self.config.stagnation_tail_guard_gens;
 
-            while next_pop.len() < pop_size {
-                let p1 = tournament_select(&fitnesses, self.config.tournament_k, &mut rng);
-                let p2 = tournament_select(&fitnesses, self.config.tournament_k, &mut rng);
-                let (mut c1, mut c2) = if rng.gen::<f64>() <= self.config.crossover_rate {
-                    sbx_crossover(&population[p1], &population[p2], self.config.sbx_eta, &mut rng)
-                } else {
-                    (population[p1].clone(), population[p2].clone())
-                };
+            if trigger_recovery {
+                gens_since_improvement = 0;
+                let slots = compute_stagnation_slots(pop_size, self.config.elitism_fraction);
+                let perturb_rate = (3.0 / (gene_len as f64)).clamp(mutation_rate, 0.25);
+                let perturb_kind = MutationKind::Polynomial { eta: 5.0 };
 
-                mutate(&mut c1, mutation_rate, self.config.mutation, &mut rng);
-                repair.repair(&mut c1);
-                next_pop.push(c1);
-
-                if next_pop.len() < pop_size {
-                    mutate(&mut c2, mutation_rate, self.config.mutation, &mut rng);
-                    repair.repair(&mut c2);
-                    next_pop.push(c2);
+                for &idx in ranked.iter().take(slots.elite) {
+                    next_pop.push(population[idx].clone());
+                }
+                for p_idx in 0..slots.perturbed {
+                    let parent = &population[ranked[p_idx % slots.elite]];
+                    let mut child = parent.clone();
+                    mutate(&mut child, perturb_rate, perturb_kind, &mut rng);
+                    repair.repair(&mut child);
+                    next_pop.push(child);
+                }
+                for _ in 0..slots.random {
+                    let mut ind: Vec<f64> = (0..gene_len).map(|_| rng.gen::<f64>()).collect();
+                    repair.repair(&mut ind);
+                    next_pop.push(ind);
+                }
+            } else {
+                for &idx in ranked.iter().take(elite_count) {
+                    next_pop.push(population[idx].clone());
                 }
             }
+
+            let ctx = OffspringContext {
+                population: &population,
+                fitnesses: &fitnesses,
+                mutation_rate,
+                active_mutation,
+                repair,
+            };
+            self.fill_offspring(&mut next_pop, &ctx, &mut rng);
 
             population = next_pop;
             fitnesses = evaluate_parallel(&population, evaluator);
@@ -283,6 +385,15 @@ impl GaEngine {
                 best_fitness = fitnesses[best_idx];
                 best_genes = population[best_idx].clone();
             }
+            if best_fitness.is_finite()
+                && (!stagnation_anchor.is_finite()
+                    || (stagnation_anchor - best_fitness) >= self.config.stagnation_epsilon)
+            {
+                stagnation_anchor = best_fitness;
+                gens_since_improvement = 0;
+            } else {
+                gens_since_improvement += 1;
+            }
         }
 
         GaResult {
@@ -292,6 +403,47 @@ impl GaEngine {
             total_evaluations,
         }
     }
+
+    fn fill_offspring<R: Rng, Rep: GeneRepair>(
+        &self,
+        next_pop: &mut Vec<Vec<f64>>,
+        ctx: &OffspringContext<'_, Rep>,
+        rng: &mut R,
+    ) {
+        let pop_size = self.config.population_size;
+        while next_pop.len() < pop_size {
+            let p1 = tournament_select(ctx.fitnesses, self.config.tournament_k, rng);
+            let p2 = tournament_select(ctx.fitnesses, self.config.tournament_k, rng);
+            let (mut c1, mut c2) = if rng.gen::<f64>() <= self.config.crossover_rate {
+                sbx_crossover(
+                    &ctx.population[p1],
+                    &ctx.population[p2],
+                    self.config.sbx_eta,
+                    rng,
+                )
+            } else {
+                (ctx.population[p1].clone(), ctx.population[p2].clone())
+            };
+
+            mutate(&mut c1, ctx.mutation_rate, ctx.active_mutation, rng);
+            ctx.repair.repair(&mut c1);
+            next_pop.push(c1);
+
+            if next_pop.len() < pop_size {
+                mutate(&mut c2, ctx.mutation_rate, ctx.active_mutation, rng);
+                ctx.repair.repair(&mut c2);
+                next_pop.push(c2);
+            }
+        }
+    }
+}
+
+struct OffspringContext<'a, Rep> {
+    population: &'a [Vec<f64>],
+    fitnesses: &'a [f64],
+    mutation_rate: f64,
+    active_mutation: MutationKind,
+    repair: &'a Rep,
 }
 
 fn clamp_unit_genes(genes: &mut [f64]) {
@@ -440,6 +592,9 @@ fn mutate<R: Rng>(genes: &mut [f64], mutation_rate: f64, kind: MutationKind, rng
                 let z = (-2.0 * u1.ln()).sqrt() * (std::f64::consts::TAU * u2).cos();
                 *g = (*g + sigma * z).clamp(0.0, 1.0);
             }
+        }
+        MutationKind::AnnealedPolynomial { .. } | MutationKind::AnnealedGaussian { .. } => {
+            unreachable!("annealed mutation must be resolved via effective_mutation before mutate")
         }
     }
 }

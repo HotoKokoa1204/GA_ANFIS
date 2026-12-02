@@ -10,7 +10,7 @@ use sim::{generate_training_tracks, Track};
 
 use crate::checkpoint::{CheckpointError, WeightCheckpoint};
 use crate::engine::{AnfisRepair, GaConfig, GenerationStats, NoopRepair};
-use crate::prior::{blocker_fuzzy_prior_genes, racer_fuzzy_prior_genes};
+use crate::prior::{blocker_fuzzy_prior_population, racer_fuzzy_prior_population};
 use crate::stage1::{evolve_stage1_racer_on_tracks_seeded, Stage1Config};
 use crate::stage2::{
     evolve_stage2_anfis_blocker_seeded, evolve_stage2_mlp_blocker_seeded, Stage2Config,
@@ -244,14 +244,19 @@ where
     P: FnMut(StageProgress<'_>),
 {
     let (mut s1_seeds, mut s2_seeds) = resume_seeds(config.resume_anfis.as_ref());
-    if config.fuzzy_prior {
-        s1_seeds.push(racer_fuzzy_prior_genes());
-        s2_seeds.push(blocker_fuzzy_prior_genes());
-    }
     let s1_ga = GaConfig {
         seed,
         ..config.stage1_ga.clone()
     };
+    let s2_seed = derive_stage2_seed(seed);
+    let s2_ga = GaConfig {
+        seed: s2_seed,
+        ..config.stage2_ga.clone()
+    };
+    if config.fuzzy_prior {
+        s1_seeds.extend(racer_fuzzy_prior_population(s1_ga.population_size, seed));
+        s2_seeds.extend(blocker_fuzzy_prior_population(s2_ga.population_size, s2_seed));
+    }
     let s1_gen = s1_ga.generations;
     let s1_res = evolve_stage1_racer_on_tracks_seeded(
         tracks.to_vec(),
@@ -275,10 +280,6 @@ where
     let frozen_racer = AnfisController::from_racer_genes(&s1_res.best_genes)
         .expect("evolved Stage 1 ANFIS Racer genes must decode cleanly");
 
-    let s2_ga = GaConfig {
-        seed: derive_stage2_seed(seed),
-        ..config.stage2_ga.clone()
-    };
     let s2_gen = s2_ga.generations;
     let s2_res = evolve_stage2_anfis_blocker_seeded(
         tracks.to_vec(),

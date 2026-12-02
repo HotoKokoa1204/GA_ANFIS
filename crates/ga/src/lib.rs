@@ -9,10 +9,13 @@ pub mod training;
 
 pub use checkpoint::{CheckpointError, WeightCheckpoint};
 pub use engine::{
-    AnfisRepair, Evaluator, GaConfig, GaEngine, GaResult, GeneRepair, GenerationStats,
-    MutationKind, NoopRepair,
+    compute_stagnation_slots, effective_mutation, AnfisRepair, Evaluator, GaConfig, GaEngine,
+    GaResult, GeneRepair, GenerationStats, MutationKind, NoopRepair, StagnationSlots,
 };
-pub use prior::{blocker_fuzzy_prior_genes, racer_fuzzy_prior_genes};
+pub use prior::{
+    blocker_fuzzy_prior_genes, blocker_fuzzy_prior_population, racer_fuzzy_prior_genes,
+    racer_fuzzy_prior_population,
+};
 pub use stage1::{
     evaluate_solo_track, evolve_stage1_anfis_racer, evolve_stage1_racer,
     evolve_stage1_racer_on_tracks, evolve_stage1_racer_on_tracks_seeded,

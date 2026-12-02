@@ -21,6 +21,9 @@ pub struct PodObservation<'a> {
     pub state: &'a SimState,
     pub pod_idx: usize,
     pub role: Role,
+    /// When `true`, suppresses future-checkpoint preview (`cp2 == cp1`) on Lap 1
+    /// (`passed_checkpoints < track.checkpoints.len()`), matching 1v1 Wood–Silver discovery.
+    pub blind_lap1: bool,
 }
 
 impl<'a> PodObservation<'a> {
@@ -30,7 +33,14 @@ impl<'a> PodObservation<'a> {
             state,
             pod_idx,
             role,
+            blind_lap1: false,
         }
+    }
+
+    #[inline]
+    pub const fn with_blind_lap1(mut self, blind_lap1: bool) -> Self {
+        self.blind_lap1 = blind_lap1;
+        self
     }
 
     #[inline]
@@ -58,12 +68,15 @@ impl<'a> PodObservation<'a> {
         cps[self.pod().next_checkpoint_id % cps.len()]
     }
 
-    /// Following Checkpoint `cp2` after `cp1` for this Pod.
+    /// Following Checkpoint `cp2` after `cp1` for this Pod (`cp1` when `blind_lap1` is active on Lap 1).
     #[inline]
     pub fn cp2(&self) -> Vec2 {
         let cps = self.checkpoints();
         if cps.is_empty() {
             return self.pod().pos;
+        }
+        if self.blind_lap1 && self.pod().passed_checkpoints < cps.len() {
+            return self.cp1();
         }
         cps[(self.pod().next_checkpoint_id + 1) % cps.len()]
     }

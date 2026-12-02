@@ -502,3 +502,33 @@ fn seam2_end_to_end_world_mirror_invariance_for_racer_and_blocker() {
     }
     assert_eq!(sim.turn(), 10);
 }
+
+#[test]
+fn blind_lap1_sets_cp2_equal_cp1_and_zero_theta_next_until_lap2() {
+    let track = Track::new(
+        vec![
+            Vec2::new(2000.0, 4500.0),
+            Vec2::new(8000.0, 4500.0),
+            Vec2::new(8000.0, 8000.0),
+        ],
+        3,
+    );
+    let mut pod = PodState::new(0, 0, Vec2::new(3000.0, 4500.0), 1);
+    pod.angle_deg = 0.0;
+    pod.has_oriented = true;
+    pod.passed_checkpoints = 2; // still Lap 1 (< 3 checkpoints)
+
+    let state_lap1 = SimState::from_pods(track.clone(), vec![pod.clone()], MatchConfig::default());
+    let obs_blind_l1 = PodObservation::new(&state_lap1, 0, Role::Racer).with_blind_lap1(true);
+    assert_eq!(obs_blind_l1.cp2(), obs_blind_l1.cp1());
+    let feat_l1 = obs_blind_l1.racer_features();
+    assert_eq!(feat_l1.theta_next_norm, 0.0);
+
+    // Lap 2 (passed_checkpoints >= 3) restores full cp2 lookahead.
+    pod.passed_checkpoints = 3;
+    let state_lap2 = SimState::from_pods(track, vec![pod], MatchConfig::default());
+    let obs_blind_l2 = PodObservation::new(&state_lap2, 0, Role::Racer).with_blind_lap1(true);
+    assert_ne!(obs_blind_l2.cp2(), obs_blind_l2.cp1());
+    let feat_l2 = obs_blind_l2.racer_features();
+    assert!(feat_l2.theta_next_norm > 0.4);
+}

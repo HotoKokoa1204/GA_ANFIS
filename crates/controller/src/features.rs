@@ -212,7 +212,13 @@ pub fn extract_racer_features(pod: &PodState, cp1: Vec2, cp2: Vec2) -> RacerFeat
 
     let theta_cp1 = signed_angle_rad(heading, to_cp1);
     let v_perp = dir_cp1.cross(pod.vel);
-    let theta_next = signed_angle_rad(to_cp1, cp2 - cp1);
+    // Explicitly return 0.0 when cp2 == cp1 (e.g. Lap-1 blind mode) to avoid atan2(0, 0).
+    let next_leg = cp2 - cp1;
+    let theta_next = if next_leg.norm_sq() <= EPS_SQ {
+        0.0
+    } else {
+        signed_angle_rad(to_cp1, next_leg)
+    };
     let speed = pod.vel.norm();
 
     RacerFeatures {

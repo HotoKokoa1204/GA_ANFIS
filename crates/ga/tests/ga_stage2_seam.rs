@@ -652,4 +652,64 @@ fn fuzzy_priors_decode_cleanly_and_turn_sharply_at_large_angles() {
     let u = controller::Controller::control_continuous(&ctrl, &obs);
     assert!(u.delta_angle_deg <= -17.5, "must turn sharply left at -127 deg, got {}", u.delta_angle_deg);
     assert!(u.thrust <= 5, "must cut thrust when facing away at -127 deg, got {}", u.thrust);
+
+    // Partial warm-start population injects ~18% (1 exact + perturbed repaired variants) leaving ~80% random.
+    let racer_pop = ga::racer_fuzzy_prior_population(100, 1);
+    let blocker_pop = ga::blocker_fuzzy_prior_population(100, 2);
+    assert_eq!(racer_pop.len(), 18);
+    assert_eq!(blocker_pop.len(), 18);
+    assert_eq!(racer_pop[0], racer_genes);
+    assert_ne!(racer_pop[1], racer_genes);
+    for r in &racer_pop {
+        assert!(controller::AnfisController::from_racer_genes(r).is_ok());
+    }
+    for b in &blocker_pop {
+        assert!(controller::AnfisController::from_genes(&racer_genes, b).is_ok());
+    }
+}
+
+#[test]
+fn cli_supports_tight_hairpins_and_blind_lap1_flags() {
+    let mut out_dir = std::env::temp_dir();
+    out_dir.push(format!("ga_anfis_curriculum_cli_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&out_dir);
+
+    let bin = env!("CARGO_BIN_EXE_ga");
+    let output = std::process::Command::new(bin)
+        .args([
+            "--model",
+            "anfis",
+            "--fuzzy-prior",
+            "--tight-hairpins",
+            "--blind-lap1",
+            "--stage1-pop",
+            "4",
+            "--stage1-gens",
+            "1",
+            "--stage2-pop",
+            "2",
+            "--stage2-gens",
+            "0",
+            "--seeds",
+            "1",
+            "--max-turns",
+            "40",
+            "--out-dir",
+        ])
+        .arg(&out_dir)
+        .output()
+        .expect("run ga with --tight-hairpins --blind-lap1");
+    assert!(
+        output.status.success(),
+        "cli failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("tracks=16"));
+    assert!(stdout.contains("hairpins=true"));
+    assert!(stdout.contains("blind_lap1=true"));
+    assert!(stdout.contains("prior=true"));
+    assert!(out_dir.join("ga-anfis/stage1_seed_1.json").exists());
+
+    let _ = std::fs::remove_dir_all(&out_dir);
 }

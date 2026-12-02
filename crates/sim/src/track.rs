@@ -3,9 +3,11 @@ use crate::vec2::Vec2;
 
 const TRAINING_TRACK_SEED: u64 = 0x5452_4149_4E5F_0001;
 const UNSEEN_TRACK_SEED: u64 = 0x554E_5345_454E_0002;
+const HAIRPIN_TRACK_SEED: u64 = 0x4841_4952_5049_0003;
 const SAFE_MARGIN_X: f64 = 1600.0;
 const SAFE_MARGIN_Y: f64 = 1600.0;
 const MIN_CP_SPACING: f64 = 2200.0;
+const TIGHT_HAIRPIN_MIN_SPACING: f64 = 1400.0;
 
 /// Pure-`std` deterministic 64-bit xorshift PRNG.
 #[derive(Debug, Clone)]
@@ -94,6 +96,60 @@ pub fn generate_training_tracks() -> Vec<Track> {
         .into_iter()
         .map(|(n, archetype)| generate_track_with_rng(&mut rng, n, DEFAULT_LAPS, archetype))
         .collect()
+}
+
+/// Generates 4 deterministic close-range sharp-reversal hairpin tracks (spacing `1400..2000`
+/// units, `140°..175°` bends) designed to harden cornering without altering the 12-track benchmark.
+pub fn generate_tight_hairpin_tracks() -> Vec<Track> {
+    let mut rng = Xorshift64::new(HAIRPIN_TRACK_SEED);
+    let bounds = TrackBounds::arena_safe();
+    let cx = ARENA_WIDTH * 0.5;
+    let cy = ARENA_HEIGHT * 0.5;
+
+    let mut tracks = Vec::with_capacity(4);
+    for idx in 0..4 {
+        let mut cps = Vec::with_capacity(4);
+        let base = bounds.clamp_int_point(
+            cx + rng.gen_range_f64(-2200.0, 2200.0),
+            cy + rng.gen_range_f64(-1200.0, 1200.0),
+        );
+        cps.push(base);
+
+        // Build a close-range 140°..175° zig-zag reversal pair, then a fast exit and return.
+        let mut heading = rng.gen_range_f64(0.0, core::f64::consts::TAU);
+        let turn_sign = if idx % 2 == 0 { 1.0 } else { -1.0 };
+        let steps = [
+            (rng.gen_range_f64(1480.0, 1920.0), 0.0),
+            (
+                rng.gen_range_f64(1500.0, 1980.0),
+                turn_sign * rng.gen_range_f64(2.45, 3.00), // ~140°..172° reversal
+            ),
+            (
+                rng.gen_range_f64(4200.0, 6200.0),
+                -turn_sign * rng.gen_range_f64(2.35, 2.90),
+            ),
+        ];
+        for (dist, delta_ang) in steps {
+            heading += delta_ang;
+            let raw_x = cps.last().unwrap().x + dist * heading.cos();
+            let raw_y = cps.last().unwrap().y + dist * heading.sin();
+            let cand = bounds.clamp_int_point(raw_x, raw_y);
+            if is_far_enough(&cps, cand, TIGHT_HAIRPIN_MIN_SPACING) {
+                cps.push(cand);
+            } else {
+                push_valid_or_fallback(&mut rng, &mut cps, cand, bounds);
+            }
+        }
+        tracks.push(Track::new(cps, DEFAULT_LAPS));
+    }
+    tracks
+}
+
+/// Returns the 12 frozen benchmark training tracks plus the 4 tight-hairpin tracks (`16` total).
+pub fn generate_augmented_training_tracks() -> Vec<Track> {
+    let mut tracks = generate_training_tracks();
+    tracks.extend(generate_tight_hairpin_tracks());
+    tracks
 }
 
 /// Generates `count` deterministic unseen evaluation tracks from a seed disjoint from training.

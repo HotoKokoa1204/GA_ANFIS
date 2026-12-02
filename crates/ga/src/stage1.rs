@@ -15,6 +15,9 @@ pub struct Stage1Config {
     pub uncompleted_base_penalty: f64,
     /// Penalty multiplier per remaining checkpoint (plus normalized distance fraction to next checkpoint).
     pub remaining_checkpoint_penalty: f64,
+    /// When `true`, hides `cp2` (`theta_next = 0.0`) on Lap 1 to match Wood–Silver 1v1 discovery.
+    /// Keep `false` for Gold 2v2 formal training where all checkpoints are known from Turn 0.
+    pub blind_lap1: bool,
     /// Simulator match configuration (100-turn no-checkpoint timeout by default).
     pub match_config: MatchConfig,
 }
@@ -25,6 +28,7 @@ impl Default for Stage1Config {
             max_turns_per_track: 600,
             uncompleted_base_penalty: 2_000.0,
             remaining_checkpoint_penalty: 200.0,
+            blind_lap1: false,
             match_config: MatchConfig::default(),
         }
     }
@@ -142,7 +146,7 @@ pub fn evaluate_solo_track<C: Controller>(
     let mut status = state.status();
 
     for _ in 0..config.max_turns_per_track {
-        let obs = PodObservation::new(&state, 0, Role::Racer);
+        let obs = PodObservation::new(&state, 0, Role::Racer).with_blind_lap1(config.blind_lap1);
         let cmd = controller.decide(&obs);
         let turn_res = state.advance_turn(&[cmd]);
         status = turn_res.status;

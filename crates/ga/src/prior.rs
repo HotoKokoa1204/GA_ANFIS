@@ -1,4 +1,8 @@
 use anfis::{AnfisSpec, MembershipFunction, SugenoAnfis};
+use rand::rngs::StdRng;
+use rand::{Rng, SeedableRng};
+
+use crate::engine::{AnfisRepair, GeneRepair};
 
 /// Builds a physically principled initial GA-ANFIS **Racer** chromosome (`110` genes) so every
 /// rule in the 81-rule Steering and 54-rule Thrust grids starts with valid sign/throttle behavior
@@ -127,4 +131,57 @@ pub fn blocker_fuzzy_prior_genes() -> Vec<f64> {
     let mut genes = steer_anfis.to_genes();
     genes.extend(thrust_anfis.to_genes());
     genes
+}
+
+/// Generates a partial warm-start seed batch for `--fuzzy-prior`: 1 exact prior plus ~18%
+/// perturbed variants (immediately repaired via `repair`), leaving ~80% of the population pure
+/// random to prevent premature lock-in.
+fn build_prior_population(
+    base_prior: Vec<f64>,
+    pop_size: usize,
+    seed: u64,
+    repair: &AnfisRepair,
+) -> Vec<Vec<f64>> {
+    if pop_size == 0 {
+        return Vec::new();
+    }
+    let mut seeds = Vec::new();
+    let mut exact = base_prior.clone();
+    repair.repair(&mut exact);
+    seeds.push(exact);
+
+    // 15%..=20% total prior share (1 exact + perturbed variants), capped to pop_size.
+    let target_total = ((pop_size as f64 * 0.18).round() as usize)
+        .max(1)
+        .min(pop_size);
+    let mut rng = StdRng::seed_from_u64(seed ^ 0xA5A5_5A5A_1234_5678);
+    while seeds.len() < target_total {
+        let mut variant = base_prior.clone();
+        for g in &mut variant {
+            if rng.gen::<f64>() < 0.35 {
+                let delta = rng.gen_range(-0.12_f64..=0.12_f64);
+                *g = (*g + delta).clamp(0.0, 1.0);
+            }
+        }
+        repair.repair(&mut variant);
+        seeds.push(variant);
+    }
+    seeds
+}
+
+/// Builds the partial warm-start seed set (1 exact + ~18% repaired perturbed variants) for
+/// Stage 1 **Racer** ANFIS.
+pub fn racer_fuzzy_prior_population(pop_size: usize, seed: u64) -> Vec<Vec<f64>> {
+    build_prior_population(racer_fuzzy_prior_genes(), pop_size, seed, &AnfisRepair::racer())
+}
+
+/// Builds the partial warm-start seed set (1 exact + ~18% repaired perturbed variants) for
+/// Stage 2 **Blocker** ANFIS.
+pub fn blocker_fuzzy_prior_population(pop_size: usize, seed: u64) -> Vec<Vec<f64>> {
+    build_prior_population(
+        blocker_fuzzy_prior_genes(),
+        pop_size,
+        seed,
+        &AnfisRepair::blocker(),
+    )
 }

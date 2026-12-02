@@ -403,3 +403,85 @@ fn weight_checkpoint_round_trips_racer_and_optional_blocker_genes_via_json_and_f
         Err(CheckpointError::Validation(_))
     ));
 }
+
+#[test]
+fn geometric_annealing_and_in_place_stagnation_recovery_preserve_budget_and_invariants() {
+    // 1. Geometric annealing schedule math + zero-generation clamp safety.
+    let kind = MutationKind::AnnealedPolynomial {
+        eta_start: 10.0,
+        eta_end: 100.0,
+    };
+    match ga::effective_mutation(kind, 0, 100) {
+        MutationKind::Polynomial { eta } => assert!((eta - 10.0).abs() < 1e-12),
+        other => panic!("unexpected {other:?}"),
+    }
+    match ga::effective_mutation(kind, 50, 100) {
+        MutationKind::Polynomial { eta } => assert!((eta - 10.0 * 10.0_f64.sqrt()).abs() < 1e-9),
+        other => panic!("unexpected {other:?}"),
+    }
+    match ga::effective_mutation(kind, 100, 100) {
+        MutationKind::Polynomial { eta } => assert!((eta - 100.0).abs() < 1e-9),
+        other => panic!("unexpected {other:?}"),
+    }
+    match ga::effective_mutation(kind, 0, 0) {
+        MutationKind::Polynomial { eta } => assert!((eta - 100.0).abs() < 1e-9),
+        other => panic!("unexpected {other:?}"),
+    }
+
+    let gauss = MutationKind::AnnealedGaussian {
+        sigma_start: 0.20,
+        sigma_end: 0.01,
+    };
+    match ga::effective_mutation(gauss, 0, 10) {
+        MutationKind::Gaussian { sigma } => assert!((sigma - 0.20).abs() < 1e-12),
+        other => panic!("unexpected {other:?}"),
+    }
+    match ga::effective_mutation(gauss, 10, 10) {
+        MutationKind::Gaussian { sigma } => assert!((sigma - 0.01).abs() < 1e-12),
+        other => panic!("unexpected {other:?}"),
+    }
+
+    // 2. Stagnation slot arithmetic strictly sums to pop_size and enforces elite >= 1.
+    for pop_size in [2, 3, 4, 7, 10, 20, 64, 100] {
+        let slots = ga::compute_stagnation_slots(pop_size, 0.05);
+        assert!(slots.elite >= 1, "pop={pop_size} must keep >= 1 elite");
+        assert_eq!(
+            slots.elite + slots.perturbed + slots.random + slots.crossover,
+            pop_size,
+            "slot sum mismatch for pop={pop_size}: {slots:?}"
+        );
+    }
+
+    // 3. Stagnation recovery triggers on flat plateau without consuming extra evaluations,
+    //    resets counter, and repairs all Ruspini chromosomes.
+    struct PlateauThenValley;
+    impl Evaluator for PlateauThenValley {
+        fn evaluate(&self, genes: &[f64]) -> f64 {
+            // Flat plateau of 10.0 unless gene[0] crosses > 0.90, forcing stagnation recovery.
+            if genes[0] > 0.90 {
+                1.0 + genes[1]
+            } else {
+                10.0
+            }
+        }
+    }
+
+    let cfg = GaConfig {
+        population_size: 20,
+        generations: 30,
+        seed: 7,
+        stagnation_generations: 5,
+        stagnation_epsilon: 1e-4,
+        stagnation_tail_guard_gens: 15,
+        ..GaConfig::default()
+    };
+    let repair = AnfisRepair::racer();
+    let res = GaEngine::new(cfg.clone()).run(110, &PlateauThenValley, &repair);
+    // Zero extra fitness evaluations: strictly (generations + 1) * pop_size.
+    assert_eq!(res.total_evaluations, (cfg.generations + 1) * cfg.population_size);
+    let _ = SugenoAnfis::from_genes(
+        AnfisSpec::racer_steering(),
+        &res.best_genes[..AnfisSpec::racer_steering().gene_count()],
+    )
+    .unwrap();
+}

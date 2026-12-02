@@ -613,7 +613,8 @@ fn wood3_single_line_per_turn_responds_immediately_without_timeout() {
     let mut reader = BufReader::new(child.stdout.take().unwrap());
 
     // Send 1 line at a time (no opponent line!) and wait for immediate response each turn.
-    // Tests both 4-integer Wood 3 tutorial format and 6-integer Wood 3 arena format.
+    // Tests both 4-integer Wood 3 tutorial/arena format and 6-integer 1-line format:
+    // Wood 3 accepts only numeric thrust (never BOOST or SHIELD).
     let turns = [
         "3000 4500 9000 4500\n",
         "3200 4500 9000 4500\n",
@@ -626,6 +627,7 @@ fn wood3_single_line_per_turn_responds_immediately_without_timeout() {
         let mut line_out = String::new();
         reader.read_line(&mut line_out).unwrap();
         let cmd = parse_submission_line(line_out.trim());
+        assert_ne!(cmd.action, Action::Boost);
         assert_ne!(cmd.action, Action::Shield);
     }
     drop(child_in);

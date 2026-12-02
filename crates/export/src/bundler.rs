@@ -649,7 +649,12 @@ fn run_1v1_loop<R: BufRead, W: Write>(
 
         let obs = controller::PodObservation::new(&sim_state, 0, controller::Role::Racer);
         let mut cmd = racer_ctrl.decide(&obs);
-        if !ALLOW_1V1_SHIELD && matches!(cmd.action, sim::Action::Shield) {
+        // Wood 3 sends 4 integers / 1 line per turn and rejects both BOOST and SHIELD.
+        let is_wood3 = p1_nums.len() < 6 || has_opp_line == Some(false);
+        if is_wood3 && matches!(cmd.action, sim::Action::Boost) {
+            cmd.action = sim::Action::Thrust(100);
+        }
+        if (is_wood3 || !ALLOW_1V1_SHIELD) && matches!(cmd.action, sim::Action::Shield) {
             cmd.action = sim::Action::Thrust(0);
         }
 

@@ -493,6 +493,7 @@ fn run_1v1_loop<R: BufRead, W: Write>(
     let mut passed_cps = 0usize;
     let mut prev_my_pos: Option<sim::Vec2> = None;
     let mut prev_opp_pos: Option<sim::Vec2> = None;
+    let mut has_opp_line: Option<bool> = None;
     let mut boost_used = false;
     let mut shield_cooldown = 0u8;
     let mut my_angle_deg = 0.0f64;
@@ -500,7 +501,7 @@ fn run_1v1_loop<R: BufRead, W: Write>(
     let mut pending_first = Some(first_line_nums);
 
     loop {
-        let p1_nums = match pending_first.take() {
+        let mut p1_nums = match pending_first.take() {
             Some(nums) => nums,
             None => {
                 let Some(line) = read_non_empty_line(reader, line_buf) else {
@@ -509,21 +510,66 @@ fn run_1v1_loop<R: BufRead, W: Write>(
                 parse_nums(&line)
             }
         };
-        if p1_nums.len() < 6 {
-            return;
-        }
-        let Some(opp_line) = read_non_empty_line(reader, line_buf) else {
-            return;
+
+        // On Turn 0 we do not block waiting for an opponent line because Wood 3 sends only 1 line
+        // per turn. On Turn 1, if the next line has 2 integers (`opp_x opp_y`), that was Turn 0's
+        // opponent line, confirming a 2-line protocol (Wood 2 / Bronze / Silver).
+        let opp_pos_opt = if turn == 0 {
+            None
+        } else {
+            match has_opp_line {
+                None => {
+                    if p1_nums.len() == 2 {
+                        has_opp_line = Some(true);
+                        prev_opp_pos = Some(sim::Vec2::new(p1_nums[0] as f64, p1_nums[1] as f64));
+                        let Some(next_p1) = read_non_empty_line(reader, line_buf) else {
+                            return;
+                        };
+                        p1_nums = parse_nums(&next_p1);
+                        if p1_nums.len() < 4 {
+                            return;
+                        }
+                        let Some(opp_line) = read_non_empty_line(reader, line_buf) else {
+                            return;
+                        };
+                        let opp_nums = parse_nums(&opp_line);
+                        if opp_nums.len() < 2 {
+                            return;
+                        }
+                        Some(sim::Vec2::new(opp_nums[0] as f64, opp_nums[1] as f64))
+                    } else {
+                        has_opp_line = Some(false);
+                        None
+                    }
+                }
+                Some(true) => {
+                    if p1_nums.len() < 4 {
+                        return;
+                    }
+                    let Some(opp_line) = read_non_empty_line(reader, line_buf) else {
+                        return;
+                    };
+                    let opp_nums = parse_nums(&opp_line);
+                    if opp_nums.len() < 2 {
+                        return;
+                    }
+                    Some(sim::Vec2::new(opp_nums[0] as f64, opp_nums[1] as f64))
+                }
+                Some(false) => None,
+            }
         };
-        let opp_nums = parse_nums(&opp_line);
-        if opp_nums.len() < 2 {
+
+        if p1_nums.len() < 4 {
             return;
         }
 
         let my_pos = sim::Vec2::new(p1_nums[0] as f64, p1_nums[1] as f64);
         let cp_pos = sim::Vec2::new(p1_nums[2] as f64, p1_nums[3] as f64);
-        let next_cp_angle = p1_nums[5] as f64;
-        let opp_pos = sim::Vec2::new(opp_nums[0] as f64, opp_nums[1] as f64);
+        let next_cp_angle = if p1_nums.len() >= 6 {
+            Some(p1_nums[5] as f64)
+        } else {
+            None
+        };
 
         let cp_idx = if let Some(idx) = discovered_cps
             .iter()
@@ -552,13 +598,15 @@ fn run_1v1_loop<R: BufRead, W: Write>(
         };
 
         let my_vel = prev_my_pos.map_or(sim::Vec2::ZERO, |p| my_pos - p);
-        let opp_vel = prev_opp_pos.map_or(sim::Vec2::ZERO, |p| opp_pos - p);
         prev_my_pos = Some(my_pos);
-        prev_opp_pos = Some(opp_pos);
 
         let to_cp = cp_pos - my_pos;
         let to_cp_deg = to_cp.y.atan2(to_cp.x).to_degrees();
-        let computed_angle = sim::wrap_deg_360(to_cp_deg - next_cp_angle);
+        let computed_angle = match next_cp_angle {
+            Some(rel_deg) => sim::wrap_deg_360(to_cp_deg - rel_deg),
+            None if turn == 0 => sim::wrap_deg_360(to_cp_deg),
+            None => my_angle_deg,
+        };
         let has_oriented = turn > 0;
         let angle_deg = if has_oriented {
             let pred = my_angle_deg;
@@ -570,11 +618,6 @@ fn run_1v1_loop<R: BufRead, W: Write>(
         } else {
             computed_angle
         };
-        let opp_angle_deg = if opp_vel.norm_sq() > 1e-6 {
-            sim::wrap_deg_360(opp_vel.y.atan2(opp_vel.x).to_degrees())
-        } else {
-            0.0
-        };
 
         let mut my_pod = sim::PodState::new(0, 0, my_pos, next_cp_id);
         my_pod.vel = my_vel;
@@ -584,13 +627,24 @@ fn run_1v1_loop<R: BufRead, W: Write>(
         my_pod.boost_used = boost_used;
         my_pod.shield_cooldown = shield_cooldown;
 
-        let mut opp_pod = sim::PodState::new(0, 1, opp_pos, next_cp_id);
-        opp_pod.vel = opp_vel;
-        opp_pod.angle_deg = opp_angle_deg;
-        opp_pod.has_oriented = has_oriented;
+        let pods = if let Some(opp_pos) = opp_pos_opt {
+            let opp_vel = prev_opp_pos.map_or(sim::Vec2::ZERO, |p| opp_pos - p);
+            prev_opp_pos = Some(opp_pos);
+            let opp_angle_deg = if opp_vel.norm_sq() > 1e-6 {
+                sim::wrap_deg_360(opp_vel.y.atan2(opp_vel.x).to_degrees())
+            } else {
+                0.0
+            };
+            let mut opp_pod = sim::PodState::new(0, 1, opp_pos, next_cp_id);
+            opp_pod.vel = opp_vel;
+            opp_pod.angle_deg = opp_angle_deg;
+            opp_pod.has_oriented = has_oriented;
+            vec![my_pod, opp_pod]
+        } else {
+            vec![my_pod]
+        };
 
-        let mut sim_state =
-            sim::SimState::from_pods(track, vec![my_pod, opp_pod], sim::MatchConfig::default());
+        let mut sim_state = sim::SimState::from_pods(track, pods, sim::MatchConfig::default());
         sim_state.set_turn(turn);
 
         let obs = controller::PodObservation::new(&sim_state, 0, controller::Role::Racer);
@@ -624,7 +678,7 @@ fn main() {
     let first_nums = parse_nums(&first_line);
     if first_nums.len() == 1 {
         run_2v2_loop(&mut reader, &mut writer, &mut line_buf, first_nums[0]);
-    } else if first_nums.len() >= 6 {
+    } else if first_nums.len() >= 4 {
         run_1v1_loop(&mut reader, &mut writer, &mut line_buf, first_nums);
     }
 }

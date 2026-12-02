@@ -597,3 +597,38 @@ fn auto_detects_1v1_protocol_across_wood_bronze_and_optional_silver_shield() {
     let _ = fs::remove_dir_all(&silver_dir);
     let _ = fs::remove_dir_all(&silver_temp);
 }
+
+#[test]
+fn wood3_single_line_per_turn_responds_immediately_without_timeout() {
+    let weights = default_trained_weights();
+    let src = bundle_submission(&weights).expect("bundle default");
+    let (dir, bin) = compile_submission(&src, "wood3_1line");
+
+    let mut child = Command::new(&bin)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("spawn wood3 binary");
+    let mut child_in = child.stdin.take().unwrap();
+    let mut reader = BufReader::new(child.stdout.take().unwrap());
+
+    // Send 1 line at a time (no opponent line!) and wait for immediate response each turn.
+    // Tests both 4-integer Wood 3 tutorial format and 6-integer Wood 3 arena format.
+    let turns = [
+        "3000 4500 9000 4500\n",
+        "3200 4500 9000 4500\n",
+        "3500 4500 9000 4500 5500 0\n",
+        "4000 4500 9000 4500 5000 0\n",
+    ];
+    for line_in in turns {
+        child_in.write_all(line_in.as_bytes()).unwrap();
+        child_in.flush().unwrap();
+        let mut line_out = String::new();
+        reader.read_line(&mut line_out).unwrap();
+        let cmd = parse_submission_line(line_out.trim());
+        assert_ne!(cmd.action, Action::Shield);
+    }
+    drop(child_in);
+    assert!(child.wait().unwrap().success());
+    let _ = fs::remove_dir_all(&dir);
+}

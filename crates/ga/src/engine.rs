@@ -191,6 +191,17 @@ impl GaEngine {
         evaluator: &E,
         repair: &R,
     ) -> GaResult {
+        self.run_with_progress(gene_len, seed_chromosomes, evaluator, repair, |_, _| {})
+    }
+
+    pub fn run_with_progress<E: Evaluator, R: GeneRepair, P: FnMut(&GenerationStats, usize)>(
+        &self,
+        gene_len: usize,
+        seed_chromosomes: &[Vec<f64>],
+        evaluator: &E,
+        repair: &R,
+        mut on_generation: P,
+    ) -> GaResult {
         assert!(gene_len > 0, "gene_len must be > 0");
         let pop_size = self.config.population_size;
         let mut rng = StdRng::seed_from_u64(self.config.seed);
@@ -211,7 +222,9 @@ impl GaEngine {
         let mut fitnesses = evaluate_parallel(&population, evaluator);
         let mut total_evaluations = population.len();
         let mut history = Vec::with_capacity(self.config.generations + 1);
-        history.push(compute_stats(0, &fitnesses, total_evaluations));
+        let gen0_stats = compute_stats(0, &fitnesses, total_evaluations);
+        on_generation(&gen0_stats, self.config.generations);
+        history.push(gen0_stats);
 
         let mut best_idx = best_index(&fitnesses);
         let mut best_genes = population[best_idx].clone();
@@ -261,7 +274,9 @@ impl GaEngine {
             population = next_pop;
             fitnesses = evaluate_parallel(&population, evaluator);
             total_evaluations += population.len();
-            history.push(compute_stats(generation, &fitnesses, total_evaluations));
+            let gen_stats = compute_stats(generation, &fitnesses, total_evaluations);
+            on_generation(&gen_stats, self.config.generations);
+            history.push(gen_stats);
 
             best_idx = best_index(&fitnesses);
             if fitnesses[best_idx] < best_fitness {

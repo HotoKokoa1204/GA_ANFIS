@@ -13,7 +13,9 @@ use sim::{
     Track,
 };
 
-use crate::engine::{AnfisRepair, Evaluator, GaConfig, GaEngine, GaResult, GeneRepair, NoopRepair};
+use crate::engine::{
+    AnfisRepair, Evaluator, GaConfig, GaEngine, GaResult, GeneRepair, GenerationStats, NoopRepair,
+};
 
 const ARENA_DIAGONAL_SCALE: f64 = 20_000.0;
 
@@ -621,6 +623,39 @@ where
     B: Controller,
     Rep: GeneRepair,
 {
+    evolve_stage2_blocker_on_tracks_with_progress(
+        tracks,
+        frozen_racer,
+        opponents,
+        ga_config,
+        stage2_config,
+        gene_len,
+        repair,
+        build_blocker,
+        |_, _| {},
+    )
+}
+
+/// Runs Stage 2 Blocker evolution on custom `tracks` and `opponents` while reporting progress.
+#[allow(clippy::too_many_arguments)]
+pub fn evolve_stage2_blocker_on_tracks_with_progress<R, F, B, Err, Rep, P>(
+    tracks: Vec<Track>,
+    frozen_racer: R,
+    opponents: Vec<OpponentEntry>,
+    ga_config: GaConfig,
+    stage2_config: Stage2Config,
+    gene_len: usize,
+    repair: &Rep,
+    build_blocker: F,
+    on_generation: P,
+) -> GaResult
+where
+    R: Controller + Sync,
+    F: Fn(&[f64]) -> Result<B, Err> + Sync,
+    B: Controller,
+    Rep: GeneRepair,
+    P: FnMut(&GenerationStats, usize),
+{
     let evaluator = Stage2Evaluator::new(
         tracks,
         frozen_racer,
@@ -628,7 +663,7 @@ where
         stage2_config,
         build_blocker,
     );
-    GaEngine::new(ga_config).run(gene_len, &evaluator, repair)
+    GaEngine::new(ga_config).run_with_progress(gene_len, &[], &evaluator, repair, on_generation)
 }
 
 /// Runs Stage 2 GA-ANFIS Blocker (`81` genes) evolution on `tracks` with a frozen Stage 1
@@ -640,10 +675,38 @@ pub fn evolve_stage2_anfis_blocker(
     ga_config: GaConfig,
     stage2_config: Stage2Config,
 ) -> GaResult {
+    evolve_stage2_anfis_blocker_with_progress(
+        tracks,
+        frozen_racer,
+        tuned_vector_params,
+        ga_config,
+        stage2_config,
+        |_, _| {},
+    )
+}
+
+/// Runs Stage 2 GA-ANFIS Blocker evolution while reporting per-generation progress.
+pub fn evolve_stage2_anfis_blocker_with_progress<P>(
+    tracks: Vec<Track>,
+    frozen_racer: AnfisController,
+    tuned_vector_params: VectorHeuristicParams,
+    ga_config: GaConfig,
+    stage2_config: Stage2Config,
+    on_generation: P,
+) -> GaResult
+where
+    P: FnMut(&GenerationStats, usize),
+{
     let repair = AnfisRepair::blocker();
     let evaluator =
         Stage2Evaluator::anfis_blocker(tracks, frozen_racer, tuned_vector_params, stage2_config);
-    GaEngine::new(ga_config).run(RoleAnfis::BLOCKER_GENE_COUNT, &evaluator, &repair)
+    GaEngine::new(ga_config).run_with_progress(
+        RoleAnfis::BLOCKER_GENE_COUNT,
+        &[],
+        &evaluator,
+        &repair,
+        on_generation,
+    )
 }
 
 /// Runs Stage 2 GA-MLP Blocker (`82` genes) evolution on `tracks` with a frozen Stage 1
@@ -655,7 +718,35 @@ pub fn evolve_stage2_mlp_blocker(
     ga_config: GaConfig,
     stage2_config: Stage2Config,
 ) -> GaResult {
+    evolve_stage2_mlp_blocker_with_progress(
+        tracks,
+        frozen_racer,
+        tuned_vector_params,
+        ga_config,
+        stage2_config,
+        |_, _| {},
+    )
+}
+
+/// Runs Stage 2 GA-MLP Blocker evolution while reporting per-generation progress.
+pub fn evolve_stage2_mlp_blocker_with_progress<P>(
+    tracks: Vec<Track>,
+    frozen_racer: MlpController,
+    tuned_vector_params: VectorHeuristicParams,
+    ga_config: GaConfig,
+    stage2_config: Stage2Config,
+    on_generation: P,
+) -> GaResult
+where
+    P: FnMut(&GenerationStats, usize),
+{
     let evaluator =
         Stage2Evaluator::mlp_blocker(tracks, frozen_racer, tuned_vector_params, stage2_config);
-    GaEngine::new(ga_config).run(MlpSpec::blocker().gene_count(), &evaluator, &NoopRepair)
+    GaEngine::new(ga_config).run_with_progress(
+        MlpSpec::blocker().gene_count(),
+        &[],
+        &evaluator,
+        &NoopRepair,
+        on_generation,
+    )
 }

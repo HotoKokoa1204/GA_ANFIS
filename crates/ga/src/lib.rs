@@ -13,17 +13,21 @@ pub use engine::{
 };
 pub use stage1::{
     evaluate_solo_track, evolve_stage1_anfis_racer, evolve_stage1_racer,
-    evolve_stage1_racer_on_tracks, AnfisRacerFactory, Stage1Config, Stage1Evaluator, Stage1Report,
-    TrackEvalResult,
+    evolve_stage1_racer_on_tracks, evolve_stage1_racer_on_tracks_with_progress,
+    AnfisRacerFactory, Stage1Config, Stage1Evaluator, Stage1Report, TrackEvalResult,
 };
 pub use stage2::{
     build_mixed_opponent_pool, evaluate_2v2_match, evolve_stage2_anfis_blocker,
-    evolve_stage2_blocker_on_tracks, evolve_stage2_mlp_blocker, AnfisBlockerAdapter,
-    AnfisBlockerFactory, MatchEvalResult, MlpBlockerAdapter, MlpBlockerFactory, OpponentEntry,
-    OpponentKind, Stage2Config, Stage2Evaluator, Stage2Report,
+    evolve_stage2_anfis_blocker_with_progress, evolve_stage2_blocker_on_tracks,
+    evolve_stage2_blocker_on_tracks_with_progress, evolve_stage2_mlp_blocker,
+    evolve_stage2_mlp_blocker_with_progress, AnfisBlockerAdapter, AnfisBlockerFactory,
+    MatchEvalResult, MlpBlockerAdapter, MlpBlockerFactory, OpponentEntry, OpponentKind,
+    Stage2Config, Stage2Evaluator, Stage2Report,
 };
 pub use training::{
-    load_vector_params_json, run_anfis_pipeline, run_default_training_suite, run_mlp_pipeline,
-    run_training_suite, save_vector_params_json, ModelSelection, SeedRunResult, TrainingBundle,
+    load_vector_params_json, run_anfis_pipeline, run_anfis_pipeline_with_progress,
+    run_default_training_suite, run_mlp_pipeline, run_mlp_pipeline_with_progress,
+    run_training_suite, run_training_suite_to_dir, run_training_suite_with_progress,
+    save_vector_params_json, ModelSelection, SeedRunResult, StageProgress, TrainingBundle,
     TrainingConfig, DEFAULT_SEEDS,
 };

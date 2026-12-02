@@ -510,6 +510,10 @@ fn cli_binary_runs_seeded_equal_budget_training_and_writes_checkpoints() {
         output.status,
         String::from_utf8_lossy(&output.stderr)
     );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("[ga-anfis seed=1 stage1]"));
+    assert!(stdout.contains("[ga-anfis seed=1 stage2]"));
+    assert!(stdout.contains("[ga-mlp   seed=2 stage2]"));
 
     let anfis_best = WeightCheckpoint::load_from_path(out_dir.join("ga-anfis/best.json")).unwrap();
     let mlp_best = WeightCheckpoint::load_from_path(out_dir.join("ga-mlp/best.json")).unwrap();
@@ -519,6 +523,58 @@ fn cli_binary_runs_seeded_equal_budget_training_and_writes_checkpoints() {
     assert!(out_dir.join("ga-anfis/seed_2.json").exists());
     assert!(out_dir.join("ga-mlp/seed_1.json").exists());
     assert!(out_dir.join("ga-mlp/seed_2.json").exists());
+    assert!(out_dir.join("manifest.json").exists());
+
+    let _ = std::fs::remove_dir_all(&out_dir);
+}
+
+#[test]
+fn incremental_training_saves_seed1_before_seed2_starts() {
+    let mut out_dir = std::env::temp_dir();
+    out_dir.push(format!("ga_anfis_inc_save_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&out_dir);
+
+    let tracks = vec![generate_training_tracks()[0].clone()];
+    let ga_cfg = GaConfig {
+        population_size: 2,
+        generations: 1,
+        seed: 1,
+        ..GaConfig::default()
+    };
+    let cfg = TrainingConfig {
+        stage1_ga: ga_cfg.clone(),
+        stage2_ga: ga_cfg,
+        stage1: Stage1Config {
+            max_turns_per_track: 50,
+            ..Stage1Config::default()
+        },
+        stage2: Stage2Config {
+            max_turns_per_match: 50,
+            ..Stage2Config::default()
+        },
+        seeds: vec![1, 2],
+        models: ModelSelection::AnfisOnly,
+    };
+
+    let mut saw_seed1_saved_before_seed2 = false;
+    let mut progress_count = 0usize;
+    let bundle = ga::run_training_suite_to_dir(&tracks, &cfg, &out_dir, |p| {
+        progress_count += 1;
+        if p.seed == 2
+            && p.stage == "stage1"
+            && out_dir.join("ga-anfis/seed_1.json").exists()
+            && out_dir.join("vector_params.json").exists()
+        {
+            saw_seed1_saved_before_seed2 = true;
+        }
+    })
+    .unwrap();
+
+    assert!(saw_seed1_saved_before_seed2);
+    assert_eq!(progress_count, 8); // 2 seeds * 2 stages * (gen 0 + gen 1)
+    assert_eq!(bundle.anfis_runs.len(), 2);
+    assert!(out_dir.join("ga-anfis/seed_2.json").exists());
+    assert!(out_dir.join("ga-anfis/best.json").exists());
     assert!(out_dir.join("manifest.json").exists());
 
     let _ = std::fs::remove_dir_all(&out_dir);

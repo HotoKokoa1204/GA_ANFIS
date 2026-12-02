@@ -1,10 +1,12 @@
 use std::env;
+use std::io::{self, IsTerminal, Write as _};
 use std::path::PathBuf;
 use std::process;
+use std::time::Instant;
 
 use ga::{
-    run_training_suite, GaConfig, ModelSelection, Stage1Config, Stage2Config, TrainingConfig,
-    DEFAULT_SEEDS,
+    run_training_suite_to_dir, GaConfig, ModelSelection, Stage1Config, Stage2Config,
+    StageProgress, TrainingConfig, DEFAULT_SEEDS,
 };
 use sim::generate_training_tracks;
 
@@ -213,10 +215,52 @@ fn run_cli() -> Result<(), String> {
         opts.out_dir.display()
     );
 
-    let bundle = run_training_suite(tracks, &config);
-    bundle
-        .save_to_dir(&opts.out_dir)
-        .map_err(|e| format!("failed to save checkpoints: {e}"))?;
+    let is_tty = io::stdout().is_terminal();
+    let mut active_stage: Option<(&'static str, u64, &'static str, Instant, usize)> = None;
+
+    let bundle = run_training_suite_to_dir(tracks, &config, &opts.out_dir, |p: StageProgress<'_>| {
+        let gen_now = p.stats.generation;
+        let total = p.total_generations.max(1);
+        let stage_changed = active_stage
+            .as_ref()
+            .is_none_or(|(m, s, st, _, _)| *m != p.model || *s != p.seed || *st != p.stage);
+        if stage_changed {
+            active_stage = Some((p.model, p.seed, p.stage, Instant::now(), 0));
+        }
+
+        let Some((_, _, _, start_time, last_pct_bucket)) = active_stage.as_mut() else {
+            return;
+        };
+
+        let pct = if p.total_generations == 0 {
+            100
+        } else {
+            (gen_now * 100) / total
+        };
+        let elapsed = start_time.elapsed().as_secs_f64();
+        let eta_str = if gen_now > 0 && gen_now < p.total_generations {
+            let rem = elapsed * ((p.total_generations - gen_now) as f64) / (gen_now as f64);
+            format_duration(rem)
+        } else {
+            "0.0s".to_string()
+        };
+
+        let line = format_progress_line(&p, pct, elapsed, &eta_str);
+        if is_tty {
+            print!("\r{line}   ");
+            if gen_now >= p.total_generations {
+                println!();
+            }
+            let _ = io::stdout().flush();
+        } else {
+            let bucket = pct / 25;
+            if gen_now == 0 || gen_now >= p.total_generations || bucket > *last_pct_bucket {
+                *last_pct_bucket = bucket;
+                println!("{line}");
+            }
+        }
+    })
+    .map_err(|e| format!("failed to run or save checkpoints: {e}"))?;
 
     for r in &bundle.anfis_runs {
         println!(
@@ -232,6 +276,43 @@ fn run_cli() -> Result<(), String> {
     }
     println!("Saved checkpoints to {}", opts.out_dir.display());
     Ok(())
+}
+
+fn format_progress_line(
+    p: &StageProgress<'_>,
+    pct: usize,
+    elapsed: f64,
+    eta_str: &str,
+) -> String {
+    let bar_width = 20usize;
+    let filled = (pct * bar_width) / 100;
+    let bar: String = (0..bar_width)
+        .map(|i| if i < filled { '#' } else { '-' })
+        .collect();
+    format!(
+        "[{:<8} seed={} {:<6}] [{}] {:>3}/{:<3} ({:>3}%) best={:.2} avg={:.2} elapsed={} eta={}",
+        p.model,
+        p.seed,
+        p.stage,
+        bar,
+        p.stats.generation,
+        p.total_generations,
+        pct,
+        p.stats.best_fitness,
+        p.stats.mean_fitness,
+        format_duration(elapsed),
+        eta_str
+    )
+}
+
+fn format_duration(secs: f64) -> String {
+    if secs >= 3600.0 {
+        format!("{:.1}h", secs / 3600.0)
+    } else if secs >= 60.0 {
+        format!("{:.1}m", secs / 60.0)
+    } else {
+        format!("{secs:.1}s")
+    }
 }
 
 fn main() {

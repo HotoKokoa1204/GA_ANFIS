@@ -9,9 +9,22 @@ use controller::{AnfisController, RoleAnfis};
 use sim::{generate_training_tracks, Track};
 
 use crate::checkpoint::{CheckpointError, WeightCheckpoint};
-use crate::engine::{AnfisRepair, GaConfig, NoopRepair};
-use crate::stage1::{evolve_stage1_racer_on_tracks, Stage1Config};
-use crate::stage2::{evolve_stage2_anfis_blocker, evolve_stage2_mlp_blocker, Stage2Config};
+use crate::engine::{AnfisRepair, GaConfig, GenerationStats, NoopRepair};
+use crate::stage1::{evolve_stage1_racer_on_tracks_with_progress, Stage1Config};
+use crate::stage2::{
+    evolve_stage2_anfis_blocker_with_progress, evolve_stage2_mlp_blocker_with_progress,
+    Stage2Config,
+};
+
+/// Per-generation progress snapshot emitted during Stage 1 and Stage 2 training.
+#[derive(Debug, Clone, Copy)]
+pub struct StageProgress<'a> {
+    pub model: &'static str,
+    pub seed: u64,
+    pub stage: &'static str,
+    pub stats: &'a GenerationStats,
+    pub total_generations: usize,
+}
 
 /// Default 5 training seeds used for full multi-seed equal-budget runs.
 pub const DEFAULT_SEEDS: [u64; 5] = [1, 2, 3, 4, 5];
@@ -167,18 +180,42 @@ pub fn run_anfis_pipeline(
     config: &TrainingConfig,
     seed: u64,
 ) -> SeedRunResult {
+    run_anfis_pipeline_with_progress(tracks, tuned_vector_params, config, seed, |_| {})
+}
+
+/// Runs deterministic Stage 1 + Stage 2 GA-ANFIS evolution for a single `seed` while reporting
+/// per-generation progress.
+pub fn run_anfis_pipeline_with_progress<P>(
+    tracks: &[Track],
+    tuned_vector_params: VectorHeuristicParams,
+    config: &TrainingConfig,
+    seed: u64,
+    mut on_progress: P,
+) -> SeedRunResult
+where
+    P: FnMut(StageProgress<'_>),
+{
     let s1_ga = GaConfig {
         seed,
         ..config.stage1_ga.clone()
     };
     let s1_gen = s1_ga.generations;
-    let s1_res = evolve_stage1_racer_on_tracks(
+    let s1_res = evolve_stage1_racer_on_tracks_with_progress(
         tracks.to_vec(),
         s1_ga,
         config.stage1.clone(),
         RoleAnfis::RACER_GENE_COUNT,
         &AnfisRepair::racer(),
         AnfisController::from_racer_genes,
+        |stats, total_generations| {
+            on_progress(StageProgress {
+                model: "ga-anfis",
+                seed,
+                stage: "stage1",
+                stats,
+                total_generations,
+            });
+        },
     );
 
     let frozen_racer = AnfisController::from_racer_genes(&s1_res.best_genes)
@@ -189,12 +226,21 @@ pub fn run_anfis_pipeline(
         ..config.stage2_ga.clone()
     };
     let s2_gen = s2_ga.generations;
-    let s2_res = evolve_stage2_anfis_blocker(
+    let s2_res = evolve_stage2_anfis_blocker_with_progress(
         tracks.to_vec(),
         frozen_racer,
         tuned_vector_params,
         s2_ga,
         config.stage2.clone(),
+        |stats, total_generations| {
+            on_progress(StageProgress {
+                model: "ga-anfis",
+                seed,
+                stage: "stage2",
+                stats,
+                total_generations,
+            });
+        },
     );
 
     build_seed_result(
@@ -219,18 +265,42 @@ pub fn run_mlp_pipeline(
     config: &TrainingConfig,
     seed: u64,
 ) -> SeedRunResult {
+    run_mlp_pipeline_with_progress(tracks, tuned_vector_params, config, seed, |_| {})
+}
+
+/// Runs deterministic Stage 1 + Stage 2 GA-MLP evolution for a single `seed` while reporting
+/// per-generation progress.
+pub fn run_mlp_pipeline_with_progress<P>(
+    tracks: &[Track],
+    tuned_vector_params: VectorHeuristicParams,
+    config: &TrainingConfig,
+    seed: u64,
+    mut on_progress: P,
+) -> SeedRunResult
+where
+    P: FnMut(StageProgress<'_>),
+{
     let s1_ga = GaConfig {
         seed,
         ..config.stage1_ga.clone()
     };
     let s1_gen = s1_ga.generations;
-    let s1_res = evolve_stage1_racer_on_tracks(
+    let s1_res = evolve_stage1_racer_on_tracks_with_progress(
         tracks.to_vec(),
         s1_ga,
         config.stage1.clone(),
         MlpSpec::racer().gene_count(),
         &NoopRepair,
         MlpController::from_racer_genes,
+        |stats, total_generations| {
+            on_progress(StageProgress {
+                model: "ga-mlp",
+                seed,
+                stage: "stage1",
+                stats,
+                total_generations,
+            });
+        },
     );
 
     let frozen_racer = MlpController::from_racer_genes(&s1_res.best_genes)
@@ -241,12 +311,21 @@ pub fn run_mlp_pipeline(
         ..config.stage2_ga.clone()
     };
     let s2_gen = s2_ga.generations;
-    let s2_res = evolve_stage2_mlp_blocker(
+    let s2_res = evolve_stage2_mlp_blocker_with_progress(
         tracks.to_vec(),
         frozen_racer,
         tuned_vector_params,
         s2_ga,
         config.stage2.clone(),
+        |stats, total_generations| {
+            on_progress(StageProgress {
+                model: "ga-mlp",
+                seed,
+                stage: "stage2",
+                stats,
+                total_generations,
+            });
+        },
     );
 
     build_seed_result(
@@ -265,6 +344,21 @@ pub fn run_mlp_pipeline(
 
 /// Runs the complete multi-seed equal-budget training suite on `tracks`.
 pub fn run_training_suite(tracks: &[Track], config: &TrainingConfig) -> TrainingBundle {
+    run_training_suite_with_progress(tracks, config, |_| {}, |_| {})
+}
+
+/// Runs the complete multi-seed equal-budget training suite while emitting per-generation progress
+/// and per-seed completion callbacks.
+pub fn run_training_suite_with_progress<P, S>(
+    tracks: &[Track],
+    config: &TrainingConfig,
+    mut on_progress: P,
+    mut on_seed_complete: S,
+) -> TrainingBundle
+where
+    P: FnMut(StageProgress<'_>),
+    S: FnMut(&SeedRunResult),
+{
     assert!(
         !tracks.is_empty(),
         "run_training_suite requires at least one track"
@@ -282,15 +376,26 @@ pub fn run_training_suite(tracks: &[Track], config: &TrainingConfig) -> Training
 
     for &seed in &config.seeds {
         if matches!(config.models, ModelSelection::Both | ModelSelection::AnfisOnly) {
-            anfis_runs.push(run_anfis_pipeline(
+            let run = run_anfis_pipeline_with_progress(
                 tracks,
                 tuned_vector_params,
                 config,
                 seed,
-            ));
+                &mut on_progress,
+            );
+            on_seed_complete(&run);
+            anfis_runs.push(run);
         }
         if matches!(config.models, ModelSelection::Both | ModelSelection::MlpOnly) {
-            mlp_runs.push(run_mlp_pipeline(tracks, tuned_vector_params, config, seed));
+            let run = run_mlp_pipeline_with_progress(
+                tracks,
+                tuned_vector_params,
+                config,
+                seed,
+                &mut on_progress,
+            );
+            on_seed_complete(&run);
+            mlp_runs.push(run);
         }
     }
 
@@ -299,6 +404,69 @@ pub fn run_training_suite(tracks: &[Track], config: &TrainingConfig) -> Training
         anfis_runs,
         mlp_runs,
     }
+}
+
+/// Runs the multi-seed training suite while reporting live progress and incrementally saving
+/// `vector_params.json`, per-seed checkpoints, `best.json`, and `manifest.json` after each seed.
+pub fn run_training_suite_to_dir<P>(
+    tracks: &[Track],
+    config: &TrainingConfig,
+    out_dir: impl AsRef<Path>,
+    mut on_progress: P,
+) -> Result<TrainingBundle, CheckpointError>
+where
+    P: FnMut(StageProgress<'_>),
+{
+    assert!(
+        !tracks.is_empty(),
+        "run_training_suite_to_dir requires at least one track"
+    );
+    assert!(
+        !config.seeds.is_empty(),
+        "run_training_suite_to_dir requires at least one seed"
+    );
+
+    let dir = out_dir.as_ref();
+    fs::create_dir_all(dir)?;
+
+    let tuning = tune_vector_heuristic_on_tracks(tracks);
+    let tuned_vector_params = tuning.params;
+    save_vector_params_json(&tuned_vector_params, dir.join("vector_params.json"))?;
+
+    let mut bundle = TrainingBundle {
+        tuned_vector_params,
+        anfis_runs: Vec::new(),
+        mlp_runs: Vec::new(),
+    };
+
+    for &seed in &config.seeds {
+        if matches!(config.models, ModelSelection::Both | ModelSelection::AnfisOnly) {
+            let run = run_anfis_pipeline_with_progress(
+                tracks,
+                tuned_vector_params,
+                config,
+                seed,
+                &mut on_progress,
+            );
+            bundle.anfis_runs.push(run);
+            save_model_runs(&bundle.anfis_runs, &dir.join("ga-anfis"))?;
+            fs::write(dir.join("manifest.json"), bundle.manifest_json())?;
+        }
+        if matches!(config.models, ModelSelection::Both | ModelSelection::MlpOnly) {
+            let run = run_mlp_pipeline_with_progress(
+                tracks,
+                tuned_vector_params,
+                config,
+                seed,
+                &mut on_progress,
+            );
+            bundle.mlp_runs.push(run);
+            save_model_runs(&bundle.mlp_runs, &dir.join("ga-mlp"))?;
+            fs::write(dir.join("manifest.json"), bundle.manifest_json())?;
+        }
+    }
+
+    Ok(bundle)
 }
 
 /// Runs [`run_training_suite`] across the 12 shared `sim::generate_training_tracks()`.

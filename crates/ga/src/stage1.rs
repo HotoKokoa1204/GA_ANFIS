@@ -2,7 +2,7 @@ use anfis::AnfisError;
 use controller::{AnfisController, Controller, PodObservation, Role, RoleAnfis};
 use sim::{generate_training_tracks, FinishReason, MatchConfig, MatchStatus, SimState, Track};
 
-use crate::engine::{AnfisRepair, Evaluator, GaConfig, GaEngine, GaResult, GeneRepair};
+use crate::engine::{AnfisRepair, Evaluator, GaConfig, GaEngine, GaResult, GeneRepair, GenerationStats};
 
 const ARENA_DIAGONAL_SCALE: f64 = 20_000.0;
 
@@ -237,8 +237,35 @@ where
     C: Controller,
     R: GeneRepair,
 {
+    evolve_stage1_racer_on_tracks_with_progress(
+        tracks,
+        ga_config,
+        stage1_config,
+        gene_len,
+        repair,
+        build_controller,
+        |_, _| {},
+    )
+}
+
+/// Runs Stage 1 evolution on custom `tracks` while reporting per-generation progress.
+pub fn evolve_stage1_racer_on_tracks_with_progress<F, C, Err, R, P>(
+    tracks: Vec<Track>,
+    ga_config: GaConfig,
+    stage1_config: Stage1Config,
+    gene_len: usize,
+    repair: &R,
+    build_controller: F,
+    on_generation: P,
+) -> GaResult
+where
+    F: Fn(&[f64]) -> Result<C, Err> + Sync,
+    C: Controller,
+    R: GeneRepair,
+    P: FnMut(&GenerationStats, usize),
+{
     let evaluator = Stage1Evaluator::new(tracks, stage1_config, build_controller);
-    GaEngine::new(ga_config).run(gene_len, &evaluator, repair)
+    GaEngine::new(ga_config).run_with_progress(gene_len, &[], &evaluator, repair, on_generation)
 }
 
 /// Runs Stage 1 evolution across the 12 `sim::generate_training_tracks()` for any [`Controller`] family.

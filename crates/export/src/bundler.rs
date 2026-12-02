@@ -23,16 +23,34 @@ const CTRL_ROLE: &str = include_str!("../../controller/src/role.rs");
 const CTRL_TEAM: &str = include_str!("../../controller/src/team.rs");
 const CTRL_TRIGGERS: &str = include_str!("../../controller/src/triggers.rs");
 
+/// Options controlling optional behavior in the bundled single-file CodinGame submission.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct BundleOptions {
+    /// Whether `SHIELD` commands may be emitted when running in 1v1 mode (Silver league).
+    /// Disabled by default (`false`) so the same submission runs safely in Wood 3, Wood 2, and
+    /// Bronze leagues where `SHIELD` is not yet unlocked; Gold/Legend 2v2 always enables `SHIELD`.
+    pub allow_1v1_shield: bool,
+}
+
 /// Bundles pure-`std` `sim`, `anfis`, `controller`, baked weights, and a CodinGame `stdin`/`stdout`
-/// `main()` loop into a single zero-dependency Rust source file strictly `< 100,000` characters.
+/// `main()` loop (auto-detecting 1v1 Wood–Silver vs. 2v2 Gold/Legend) into a single zero-dependency
+/// Rust source file strictly `< 100,000` characters.
 pub fn bundle_submission(weights: &TrainedWeights) -> Result<String, ExportError> {
+    bundle_submission_with_options(weights, BundleOptions::default())
+}
+
+/// Bundles a standalone single-file submission with explicit [`BundleOptions`].
+pub fn bundle_submission_with_options(
+    weights: &TrainedWeights,
+    options: BundleOptions,
+) -> Result<String, ExportError> {
     weights.validate()?;
 
     let sim_mod = stitch_sim()?;
     let anfis_mod = stitch_anfis()?;
     let controller_mod = stitch_controller()?;
 
-    let mut out = String::with_capacity(80_000);
+    let mut out = String::with_capacity(85_000);
     out.push_str("#![allow(dead_code)]\n");
     out.push_str("pub mod sim {\n");
     out.push_str(&sim_mod);
@@ -46,7 +64,7 @@ pub fn bundle_submission(weights: &TrainedWeights) -> Result<String, ExportError
     out.push_str(&controller_mod);
     out.push_str("\n}\n");
 
-    write_baked_weights(&mut out, weights);
+    write_baked_weights(&mut out, weights, options);
     out.push_str(SUBMISSION_MAIN_RS);
 
     let char_count = out.chars().count();
@@ -66,7 +84,17 @@ pub fn write_submission(
     weights: &TrainedWeights,
     out_path: impl AsRef<Path>,
 ) -> Result<usize, ExportError> {
-    let source = bundle_submission(weights)?;
+    write_submission_with_options(weights, out_path, BundleOptions::default())
+}
+
+/// Bundles a standalone single-file submission with explicit [`BundleOptions`] and writes it to
+/// `out_path`.
+pub fn write_submission_with_options(
+    weights: &TrainedWeights,
+    out_path: impl AsRef<Path>,
+    options: BundleOptions,
+) -> Result<usize, ExportError> {
+    let source = bundle_submission_with_options(weights, options)?;
     let chars = source.chars().count();
     let path = out_path.as_ref();
     if let Some(parent) = path.parent() {
@@ -268,7 +296,8 @@ fn try_char_literal_end(bytes: &[u8], start: usize) -> Option<usize> {
     }
 }
 
-fn write_baked_weights(out: &mut String, weights: &TrainedWeights) {
+fn write_baked_weights(out: &mut String, weights: &TrainedWeights, options: BundleOptions) {
+    let _ = writeln!(out, "const ALLOW_1V1_SHIELD: bool = {};", options.allow_1v1_shield);
     let _ = writeln!(
         out,
         "const RACER_GENES: [f64; {}] = [",
@@ -301,6 +330,7 @@ fn write_baked_weights(out: &mut String, weights: &TrainedWeights) {
 
 const SUBMISSION_MAIN_RS: &str = r#"
 use std::io::{self, BufRead, BufWriter, Write};
+use controller::Controller as _;
 
 fn read_non_empty_line<R: BufRead>(reader: &mut R, buf: &mut String) -> Option<String> {
     loop {
@@ -322,23 +352,41 @@ fn parse_nums(line: &str) -> Vec<i32> {
         .collect()
 }
 
-fn main() {
-    let stdin = io::stdin();
-    let mut reader = stdin.lock();
-    let stdout = io::stdout();
-    let mut writer = BufWriter::new(stdout.lock());
-    let mut line_buf = String::new();
+fn build_anfis_controller() -> controller::AnfisController {
+    match BLOCKER_GENES {
+        Some(bg) => controller::AnfisController::from_genes(&RACER_GENES, bg),
+        None => controller::AnfisController::from_racer_genes(&RACER_GENES),
+    }
+    .expect("valid baked GA-ANFIS genes")
+}
 
-    let Some(laps_line) = read_non_empty_line(&mut reader, &mut line_buf) else {
-        return;
-    };
-    let laps = laps_line.parse::<usize>().unwrap_or(3).max(1);
-    let cp_count = read_non_empty_line(&mut reader, &mut line_buf)
+fn write_pod_command<W: Write>(writer: &mut W, cmd: &sim::PodCommand) {
+    match cmd.action {
+        sim::Action::Thrust(t) => {
+            let _ = writeln!(writer, "{} {} {}", cmd.target_x, cmd.target_y, t);
+        }
+        sim::Action::Boost => {
+            let _ = writeln!(writer, "{} {} BOOST", cmd.target_x, cmd.target_y);
+        }
+        sim::Action::Shield => {
+            let _ = writeln!(writer, "{} {} SHIELD", cmd.target_x, cmd.target_y);
+        }
+    }
+}
+
+fn run_2v2_loop<R: BufRead, W: Write>(
+    reader: &mut R,
+    writer: &mut W,
+    line_buf: &mut String,
+    laps_raw: i32,
+) {
+    let laps = (laps_raw.max(1)) as usize;
+    let cp_count = read_non_empty_line(reader, line_buf)
         .and_then(|s| s.parse::<usize>().ok())
         .unwrap_or(0);
     let mut checkpoints = Vec::with_capacity(cp_count);
     for _ in 0..cp_count {
-        if let Some(line) = read_non_empty_line(&mut reader, &mut line_buf) {
+        if let Some(line) = read_non_empty_line(reader, line_buf) {
             let nums = parse_nums(&line);
             if nums.len() >= 2 {
                 checkpoints.push(sim::Vec2::new(nums[0] as f64, nums[1] as f64));
@@ -350,12 +398,7 @@ fn main() {
     }
 
     let track = sim::Track::new(checkpoints, laps);
-    let anfis = match BLOCKER_GENES {
-        Some(bg) => controller::AnfisController::from_genes(&RACER_GENES, bg),
-        None => controller::AnfisController::from_racer_genes(&RACER_GENES),
-    }
-    .expect("valid baked GA-ANFIS genes");
-    let mut team_ctrl = controller::TeamController::uniform(0, anfis);
+    let mut team_ctrl = controller::TeamController::uniform(0, build_anfis_controller());
 
     let mut passed_cps = [0usize; 4];
     let mut prev_next_cp: Option<[usize; 4]> = None;
@@ -368,7 +411,7 @@ fn main() {
         let mut pods = Vec::with_capacity(4);
         let mut next_cps = [0usize; 4];
         for idx in 0..4 {
-            let Some(line) = read_non_empty_line(&mut reader, &mut line_buf) else {
+            let Some(line) = read_non_empty_line(reader, line_buf) else {
                 return;
             };
             let nums = parse_nums(&line);
@@ -430,20 +473,159 @@ fn main() {
                 boost_used[pod_idx] = next_pod.boost_used;
                 shield_cooldown[pod_idx] = next_pod.shield_cooldown;
             }
-            match cmd.action {
-                sim::Action::Thrust(t) => {
-                    let _ = writeln!(writer, "{} {} {}", cmd.target_x, cmd.target_y, t);
-                }
-                sim::Action::Boost => {
-                    let _ = writeln!(writer, "{} {} BOOST", cmd.target_x, cmd.target_y);
-                }
-                sim::Action::Shield => {
-                    let _ = writeln!(writer, "{} {} SHIELD", cmd.target_x, cmd.target_y);
-                }
-            }
+            write_pod_command(writer, &cmd);
         }
         let _ = writer.flush();
         turn += 1;
+    }
+}
+
+fn run_1v1_loop<R: BufRead, W: Write>(
+    reader: &mut R,
+    writer: &mut W,
+    line_buf: &mut String,
+    first_line_nums: Vec<i32>,
+) {
+    let racer_ctrl = build_anfis_controller();
+    let mut discovered_cps: Vec<sim::Vec2> = Vec::new();
+    let mut lap_known = false;
+    let mut prev_cp_idx: Option<usize> = None;
+    let mut passed_cps = 0usize;
+    let mut prev_my_pos: Option<sim::Vec2> = None;
+    let mut prev_opp_pos: Option<sim::Vec2> = None;
+    let mut boost_used = false;
+    let mut shield_cooldown = 0u8;
+    let mut my_angle_deg = 0.0f64;
+    let mut turn = 0usize;
+    let mut pending_first = Some(first_line_nums);
+
+    loop {
+        let p1_nums = match pending_first.take() {
+            Some(nums) => nums,
+            None => {
+                let Some(line) = read_non_empty_line(reader, line_buf) else {
+                    return;
+                };
+                parse_nums(&line)
+            }
+        };
+        if p1_nums.len() < 6 {
+            return;
+        }
+        let Some(opp_line) = read_non_empty_line(reader, line_buf) else {
+            return;
+        };
+        let opp_nums = parse_nums(&opp_line);
+        if opp_nums.len() < 2 {
+            return;
+        }
+
+        let my_pos = sim::Vec2::new(p1_nums[0] as f64, p1_nums[1] as f64);
+        let cp_pos = sim::Vec2::new(p1_nums[2] as f64, p1_nums[3] as f64);
+        let next_cp_angle = p1_nums[5] as f64;
+        let opp_pos = sim::Vec2::new(opp_nums[0] as f64, opp_nums[1] as f64);
+
+        let cp_idx = if let Some(idx) = discovered_cps
+            .iter()
+            .position(|c| (c.x - cp_pos.x).abs() < 0.5 && (c.y - cp_pos.y).abs() < 0.5)
+        {
+            idx
+        } else {
+            discovered_cps.push(cp_pos);
+            discovered_cps.len() - 1
+        };
+
+        if let Some(prev) = prev_cp_idx {
+            if prev != cp_idx {
+                passed_cps += 1;
+                if cp_idx == 0 && discovered_cps.len() > 1 {
+                    lap_known = true;
+                }
+            }
+        }
+        prev_cp_idx = Some(cp_idx);
+
+        let (track, next_cp_id) = if lap_known {
+            (sim::Track::new(discovered_cps.clone(), 3), cp_idx)
+        } else {
+            (sim::Track::new(vec![cp_pos], 3), 0)
+        };
+
+        let my_vel = prev_my_pos.map_or(sim::Vec2::ZERO, |p| my_pos - p);
+        let opp_vel = prev_opp_pos.map_or(sim::Vec2::ZERO, |p| opp_pos - p);
+        prev_my_pos = Some(my_pos);
+        prev_opp_pos = Some(opp_pos);
+
+        let to_cp = cp_pos - my_pos;
+        let to_cp_deg = to_cp.y.atan2(to_cp.x).to_degrees();
+        let computed_angle = sim::wrap_deg_360(to_cp_deg - next_cp_angle);
+        let has_oriented = turn > 0;
+        let angle_deg = if has_oriented {
+            let pred = my_angle_deg;
+            if sim::wrap_deg_signed(pred - computed_angle).abs() <= 1.0 {
+                pred
+            } else {
+                computed_angle
+            }
+        } else {
+            computed_angle
+        };
+        let opp_angle_deg = if opp_vel.norm_sq() > 1e-6 {
+            sim::wrap_deg_360(opp_vel.y.atan2(opp_vel.x).to_degrees())
+        } else {
+            0.0
+        };
+
+        let mut my_pod = sim::PodState::new(0, 0, my_pos, next_cp_id);
+        my_pod.vel = my_vel;
+        my_pod.angle_deg = angle_deg;
+        my_pod.passed_checkpoints = passed_cps;
+        my_pod.has_oriented = has_oriented;
+        my_pod.boost_used = boost_used;
+        my_pod.shield_cooldown = shield_cooldown;
+
+        let mut opp_pod = sim::PodState::new(0, 1, opp_pos, next_cp_id);
+        opp_pod.vel = opp_vel;
+        opp_pod.angle_deg = opp_angle_deg;
+        opp_pod.has_oriented = has_oriented;
+
+        let mut sim_state =
+            sim::SimState::from_pods(track, vec![my_pod, opp_pod], sim::MatchConfig::default());
+        sim_state.set_turn(turn);
+
+        let obs = controller::PodObservation::new(&sim_state, 0, controller::Role::Racer);
+        let mut cmd = racer_ctrl.decide(&obs);
+        if !ALLOW_1V1_SHIELD && matches!(cmd.action, sim::Action::Shield) {
+            cmd.action = sim::Action::Thrust(0);
+        }
+
+        let mut next_pod = sim_state.pods()[0].clone();
+        sim::SimState::rotate_and_thrust(&mut next_pod, &cmd);
+        my_angle_deg = next_pod.angle_deg;
+        boost_used = next_pod.boost_used;
+        shield_cooldown = next_pod.shield_cooldown;
+
+        write_pod_command(writer, &cmd);
+        let _ = writer.flush();
+        turn += 1;
+    }
+}
+
+fn main() {
+    let stdin = io::stdin();
+    let mut reader = stdin.lock();
+    let stdout = io::stdout();
+    let mut writer = BufWriter::new(stdout.lock());
+    let mut line_buf = String::new();
+
+    let Some(first_line) = read_non_empty_line(&mut reader, &mut line_buf) else {
+        return;
+    };
+    let first_nums = parse_nums(&first_line);
+    if first_nums.len() == 1 {
+        run_2v2_loop(&mut reader, &mut writer, &mut line_buf, first_nums[0]);
+    } else if first_nums.len() >= 6 {
+        run_1v1_loop(&mut reader, &mut writer, &mut line_buf, first_nums);
     }
 }
 "#;

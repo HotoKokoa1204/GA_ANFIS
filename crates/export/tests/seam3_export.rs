@@ -460,3 +460,140 @@ fn cli_exports_checkpoint_weights_and_racer_only_checkpoint_with_exact_parity() 
 
     let _ = fs::remove_dir_all(&temp_dir);
 }
+
+fn format_1v1_turn_stdin(sim: &SimState) -> String {
+    let me = &sim.pods()[0];
+    let opp = &sim.pods()[1];
+    let cp = sim.track().checkpoints[me.next_checkpoint_id % sim.track().checkpoints.len()];
+    let dist = me.pos.dist(cp).round() as i32;
+    let to_cp_deg = (cp.y - me.pos.y).atan2(cp.x - me.pos.x).to_degrees();
+    let rel_angle = if sim.turn() == 0 && !me.has_oriented {
+        0
+    } else {
+        sim::wrap_deg_signed(to_cp_deg - me.angle_deg).round() as i32
+    };
+    format!(
+        "{} {} {} {} {} {}\n{} {}\n",
+        me.pos.x.round() as i32,
+        me.pos.y.round() as i32,
+        cp.x.round() as i32,
+        cp.y.round() as i32,
+        dist,
+        rel_angle,
+        opp.pos.x.round() as i32,
+        opp.pos.y.round() as i32
+    )
+}
+
+#[test]
+fn auto_detects_1v1_protocol_across_wood_bronze_and_optional_silver_shield() {
+    let weights = default_trained_weights();
+
+    // Default (Wood/Bronze safe): SHIELD suppressed in 1v1, BOOST enabled, < 100k chars.
+    let wood_src = bundle_submission(&weights).expect("bundle default 1v1/2v2");
+    assert!(wood_src.chars().count() < MAX_CODINGAME_SOURCE_CHARS);
+    let (wood_dir, wood_bin) = compile_submission(&wood_src, "1v1_wood");
+
+    // 1. Multi-lap 1v1 race verifying BOOST on Turn 0, checkpoint discovery, lap 2 transition,
+    //    and zero SHIELD commands emitted under default options.
+    let track = Track::new(
+        vec![
+            Vec2::new(3000.0, 4500.0),
+            Vec2::new(11500.0, 4500.0),
+            Vec2::new(7500.0, 7500.0),
+        ],
+        2,
+    );
+    let mut sim = SimState::from_pods(
+        track.clone(),
+        vec![
+            PodState::new(0, 0, Vec2::new(3000.0, 4500.0), 1),
+            PodState::new(0, 1, Vec2::new(3000.0, 5600.0), 1),
+        ],
+        MatchConfig::default(),
+    );
+    let opp_ctrl = AnfisController::from_racer_genes(&weights.racer_genes).unwrap();
+
+    let mut child = Command::new(&wood_bin)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("spawn 1v1 wood binary");
+    let mut child_in = child.stdin.take().unwrap();
+    let mut reader = BufReader::new(child.stdout.take().unwrap());
+
+    let mut saw_boost = false;
+    for turn in 0..80 {
+        let stdin_str = format_1v1_turn_stdin(&sim);
+        child_in.write_all(stdin_str.as_bytes()).unwrap();
+        child_in.flush().unwrap();
+
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        let cmd = parse_submission_line(line.trim());
+        assert_ne!(
+            cmd.action,
+            Action::Shield,
+            "default submission must not emit SHIELD in 1v1 at turn {turn}"
+        );
+        if cmd.action == Action::Boost {
+            assert!(!saw_boost, "BOOST must only be emitted once");
+            saw_boost = true;
+        }
+        let opp_obs = controller::PodObservation::new(&sim, 1, controller::Role::Racer);
+        let opp_cmd = controller::Controller::decide(&opp_ctrl, &opp_obs);
+        sim.advance_turn(&[cmd, opp_cmd]);
+    }
+    assert!(saw_boost, "Turn 0 straight shot > 4500 should trigger BOOST");
+    drop(child_in);
+    assert!(child.wait().unwrap().success());
+    let _ = fs::remove_dir_all(&wood_dir);
+
+    // 2. Silver mode (`allow_1v1_shield = true` via CLI `--1v1-shield`): high-speed head-on collision emits SHIELD.
+    let silver_temp = std::env::temp_dir().join(format!("ga_anfis_1v1_silver_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&silver_temp);
+    fs::create_dir_all(&silver_temp).unwrap();
+    let silver_src_path = silver_temp.join("submission_silver.rs");
+    let export_bin = env!("CARGO_BIN_EXE_export");
+    let cli_out = Command::new(export_bin)
+        .arg("--1v1-shield")
+        .arg("--out")
+        .arg(&silver_src_path)
+        .output()
+        .expect("run export CLI with --1v1-shield");
+    assert!(cli_out.status.success());
+
+    let silver_src = fs::read_to_string(&silver_src_path).unwrap();
+    let (silver_dir, silver_bin) = compile_submission(&silver_src, "1v1_silver");
+
+    // Head-on collision on Turn 1: pod 0 moving right toward cp (9000, 4500), pod 1 rushing left.
+    let collision_stdin = "\
+3000 4500 9000 4500 6000 0
+3800 4500
+3400 4500 9000 4500 5600 0
+3450 4500
+";
+    let mut silver_child = Command::new(&silver_bin)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("spawn 1v1 silver binary");
+    {
+        let mut sin = silver_child.stdin.take().unwrap();
+        sin.write_all(collision_stdin.as_bytes()).unwrap();
+    }
+    let silver_out = silver_child.wait_with_output().unwrap();
+    assert!(silver_out.status.success());
+    let out_lines: Vec<String> = String::from_utf8_lossy(&silver_out.stdout)
+        .lines()
+        .map(str::to_string)
+        .collect();
+    assert_eq!(out_lines.len(), 2);
+    let t0_cmd = parse_submission_line(&out_lines[0]);
+    let t1_cmd = parse_submission_line(&out_lines[1]);
+    assert_eq!(t0_cmd.action, Action::Boost);
+    assert_eq!(t1_cmd.action, Action::Shield);
+
+    let _ = fs::remove_dir_all(&silver_dir);
+    let _ = fs::remove_dir_all(&silver_temp);
+}

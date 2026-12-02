@@ -2,11 +2,14 @@ use std::env;
 use std::path::PathBuf;
 use std::process;
 
-use export::{default_trained_weights, load_checkpoint_json, write_submission};
+use export::{
+    default_trained_weights, load_checkpoint_json, write_submission_with_options, BundleOptions,
+};
 
 struct CliOptions {
     checkpoint: Option<PathBuf>,
     out: PathBuf,
+    allow_1v1_shield: bool,
     help: bool,
 }
 
@@ -15,6 +18,7 @@ impl Default for CliOptions {
         Self {
             checkpoint: None,
             out: PathBuf::from("submission.rs"),
+            allow_1v1_shield: false,
             help: false,
         }
     }
@@ -30,6 +34,7 @@ fn print_usage() {
          OPTIONS:\n\
          \t--checkpoint <PATH>  Load GA-ANFIS WeightCheckpoint JSON (defaults to built-in weights)\n\
          \t--out <PATH>         Output standalone .rs path (default: submission.rs)\n\
+         \t--1v1-shield         Allow SHIELD output in 1v1 mode (for Silver league; disabled by default for Wood/Bronze)\n\
          \t-h, --help           Show this help message"
     );
 }
@@ -58,6 +63,9 @@ where
                     .ok_or_else(|| "missing value for --out".to_string())?;
                 opts.out = PathBuf::from(path);
             }
+            "--1v1-shield" => {
+                opts.allow_1v1_shield = true;
+            }
             other => return Err(format!("unknown argument '{other}'")),
         }
     }
@@ -75,7 +83,14 @@ fn run() -> Result<(), String> {
         Some(path) => load_checkpoint_json(path).map_err(|e| e.to_string())?,
         None => default_trained_weights(),
     };
-    let chars = write_submission(&weights, &opts.out).map_err(|e| e.to_string())?;
+    let chars = write_submission_with_options(
+        &weights,
+        &opts.out,
+        BundleOptions {
+            allow_1v1_shield: opts.allow_1v1_shield,
+        },
+    )
+    .map_err(|e| e.to_string())?;
     println!(
         "Wrote CodinGame submission ({chars} chars) to {}",
         opts.out.display()

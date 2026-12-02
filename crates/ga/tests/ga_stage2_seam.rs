@@ -646,11 +646,10 @@ fn fuzzy_priors_decode_cleanly_and_turn_sharply_at_large_angles() {
     pod.vel = sim::Vec2::new(275.0, -273.0);
     pod.angle_deg = 315.3;
     pod.has_oriented = true;
-    let mut sim_state = sim::SimState::from_pods(track, vec![pod], sim::MatchConfig::default());
-    sim_state.set_turn(7);
+    let sim_state = sim::SimState::from_pods(track, vec![pod], sim::MatchConfig::default());
 
     let obs = controller::PodObservation::new(&sim_state, 0, controller::Role::Racer);
     let u = controller::Controller::control_continuous(&ctrl, &obs);
     assert!(u.delta_angle_deg <= -17.5, "must turn sharply left at -127 deg, got {}", u.delta_angle_deg);
-    assert!(u.thrust <= 5.0, "must cut thrust when facing away at -127 deg, got {}", u.thrust);
+    assert!(u.thrust <= 5, "must cut thrust when facing away at -127 deg, got {}", u.thrust);
 }

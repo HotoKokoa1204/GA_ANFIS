@@ -154,7 +154,7 @@ fn boost_trigger_enforces_racer_cooldown_distance_angle_and_turn0_exception() {
     pod_t1.angle_deg = 0.0;
     let mut sim_t1 = SimState::from_pods(track.clone(), vec![pod_t1], MatchConfig::default());
     // Step once to turn == 1 (with 0 thrust so position stays far from cp1)
-    sim_t1.step(&[PodCommand::new(10000, 4500, Action::Thrust(0))]);
+    sim_t1.advance_turn(&[PodCommand::new(10000, 4500, Action::Thrust(0))]);
     assert_eq!(sim_t1.turn(), 1);
     let cmd_ok = resolve_action(&sim_t1, 0, Role::Racer, PodCommand::new(10000, 4500, Action::Thrust(100)));
     assert_eq!(cmd_ok.action, Action::Boost);
@@ -167,7 +167,7 @@ fn boost_trigger_enforces_racer_cooldown_distance_angle_and_turn0_exception() {
     assert_eq!(cmd_cd_t0.action, Action::Thrust(100));
 
     let mut sim_cd_t1 = SimState::from_pods(track.clone(), vec![pod_cd], MatchConfig::default());
-    sim_cd_t1.step(&[PodCommand::new(10000, 4500, Action::Thrust(0))]);
+    sim_cd_t1.advance_turn(&[PodCommand::new(10000, 4500, Action::Thrust(0))]);
     assert_eq!(sim_cd_t1.turn(), 1);
     assert!(sim_cd_t1.pods()[0].shield_cooldown > 0);
     let cmd_cd_t1 = resolve_action(&sim_cd_t1, 0, Role::Racer, PodCommand::new(10000, 4500, Action::Thrust(100)));
@@ -184,7 +184,7 @@ fn boost_trigger_enforces_racer_cooldown_distance_angle_and_turn0_exception() {
     let mut pod_close = PodState::new(0, 0, Vec2::new(5500.0, 4500.0), 1); // dist = 4500.0 (not > 4500)
     pod_close.has_oriented = true;
     let mut sim_close = SimState::from_pods(track.clone(), vec![pod_close], MatchConfig::default());
-    sim_close.step(&[PodCommand::new(10000, 4500, Action::Thrust(0))]);
+    sim_close.advance_turn(&[PodCommand::new(10000, 4500, Action::Thrust(0))]);
     let cmd_close = resolve_action(&sim_close, 0, Role::Racer, PodCommand::new(10000, 4500, Action::Thrust(100)));
     assert_eq!(cmd_close.action, Action::Thrust(100));
 
@@ -195,7 +195,7 @@ fn boost_trigger_enforces_racer_cooldown_distance_angle_and_turn0_exception() {
     let mut sim_ang = SimState::from_pods(track, vec![pod_ang], MatchConfig::default());
     // Rotate by 15 degrees so next turn |theta_cp1| ~ 15 deg >= 12 deg
     let target_15 = Vec2::new(2000.0, 4500.0) + Vec2::from_angle_deg(15.0) * 8000.0;
-    sim_ang.step(&[PodCommand::new(
+    sim_ang.advance_turn(&[PodCommand::new(
         target_15.x.round() as i32,
         target_15.y.round() as i32,
         Action::Thrust(0),
@@ -254,6 +254,37 @@ fn shield_trigger_enforces_role_thresholds_and_racer_worsening_guard() {
     assert_eq!(
         resolve_action(&state_480, 0, Role::Racer, base_racer).action,
         Action::Thrust(100)
+    );
+}
+
+#[test]
+fn lookahead_coasts_allied_pods_and_avoids_phantom_collision_suppression() {
+    let track = test_track_for_triggers();
+
+    // Racer (team 0) at (4000, 4500) is eligible for Boost (dist=6000 > 4500, angle=0 < 12).
+    let mut racer = PodState::new(0, 0, Vec2::new(4000.0, 4500.0), 1);
+    racer.has_oriented = true;
+    racer.angle_deg = 0.0;
+
+    // Allied Blocker (team 0) sits right behind Racer pointing toward Racer.
+    // Under enemy-only lookahead, ally coasts (thrust=0) and stays at 3150 (dist=850 > 800).
+    // If ally erroneously assumed thrust=100, it would rear-end Racer and knock it into enemy at 4830.
+    let mut ally = PodState::new(1, 0, Vec2::new(3150.0, 4500.0), 1);
+    ally.has_oriented = true;
+    ally.angle_deg = 0.0;
+
+    // Enemy (team 1) holds position at 4830 after thrust=100 cancels its (-100, 0) velocity,
+    // leaving an 830-unit gap (> 800) with Racer unless the ally erroneously rear-ends Racer.
+    let mut enemy = PodState::new(0, 1, Vec2::new(4830.0, 4500.0), 1);
+    enemy.has_oriented = true;
+    enemy.angle_deg = 0.0;
+    enemy.vel = Vec2::new(-100.0, 0.0);
+
+    let state = SimState::from_pods(track, vec![racer, ally, enemy], MatchConfig::default());
+    let base_cmd = PodCommand::new(10000, 4500, Action::Thrust(0));
+    assert_eq!(
+        resolve_action(&state, 0, Role::Racer, base_cmd).action,
+        Action::Boost
     );
 }
 
@@ -390,7 +421,7 @@ fn seam2_end_to_end_world_mirror_invariance_for_racer_and_blocker() {
         assert_eq!(cmd_o.action, cmd_m.action);
     }
 
-    // 2. Axis-aligned post-step (turn == 1) exact world mirror invariance through SimState::step.
+    // 2. Axis-aligned post-turn (turn == 1) exact world mirror invariance through SimState::advance_turn.
     let axis_track = Track::new(
         vec![
             Vec2::new(2000.0, 4500.0),
@@ -436,8 +467,8 @@ fn seam2_end_to_end_world_mirror_invariance_for_racer_and_blocker() {
         };
         let cmds_o = step_hold(&s_orig);
         let cmds_m = step_hold(&s_mir);
-        s_orig.step(&cmds_o);
-        s_mir.step(&cmds_m);
+        s_orig.advance_turn(&cmds_o);
+        s_mir.advance_turn(&cmds_m);
         assert_eq!(s_orig.turn(), 1);
         assert_eq!(s_mir.turn(), 1);
 
@@ -467,7 +498,7 @@ fn seam2_end_to_end_world_mirror_invariance_for_racer_and_blocker() {
         for (idx, cmd) in team1.decide_team(&sim) {
             all_cmds[idx] = cmd;
         }
-        sim.step(&all_cmds);
+        sim.advance_turn(&all_cmds);
     }
     assert_eq!(sim.turn(), 10);
 }

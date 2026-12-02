@@ -103,14 +103,12 @@ pub fn default_trained_weights() -> TrainedWeights {
         .expect("default trained weights must be valid")
 }
 
-fn build_default_racer_genes() -> [f64; RoleAnfis::RACER_GENE_COUNT] {
-    let mut genes = [0.5_f64; RoleAnfis::RACER_GENE_COUNT];
-
-    // Racer Steering (45 genes): 6 MF genes + 39 free consequents.
-    genes[0] = 1.0; // theta_cp1_norm: [-1, 0, 1]
+fn init_default_steering_genes(genes: &mut [f64]) {
+    // Steering (45 genes): 6 MF genes + 39 free consequents.
+    genes[0] = 1.0; // theta_norm: [-1, 0, 1]
     genes[1] = 1.0; // v_perp_norm: [-1, 0, 1]
     genes[2] = 1.0; // theta_next_norm: [-1, 0, 1]
-    genes[3] = 0.0; // d_cp1_norm: [0, 0.5, 1]
+    genes[3] = 0.0; // d_norm: [0, 0.5, 1]
     genes[4] = 0.5;
     genes[5] = 1.0;
 
@@ -118,18 +116,22 @@ fn build_default_racer_genes() -> [f64; RoleAnfis::RACER_GENE_COUNT] {
         let triple = idx / 3;
         let i0 = triple / 9;
         let i1 = (triple / 3) % 3;
-        let steer_gene = if i0 == 0 {
-            0.0 // negative theta_cp1 -> steer negative
+        genes[6 + idx] = if i0 == 0 {
+            0.0 // negative heading error -> steer negative
         } else {
-            // i0 == 1 (aligned with cp1): damp lateral drift v_perp
+            // i0 == 1 (aligned): damp lateral drift
             match i1 {
                 0 => 0.65,
                 2 => 0.35,
                 _ => 0.5,
             }
         };
-        genes[6 + idx] = steer_gene;
     }
+}
+
+fn build_default_racer_genes() -> [f64; RoleAnfis::RACER_GENE_COUNT] {
+    let mut genes = [0.5_f64; RoleAnfis::RACER_GENE_COUNT];
+    init_default_steering_genes(&mut genes[..45]);
 
     // Racer Thrust (65 genes = 11 MF genes + 54 consequents).
     let t_off = 45;
@@ -162,29 +164,7 @@ fn build_default_racer_genes() -> [f64; RoleAnfis::RACER_GENE_COUNT] {
 
 fn build_default_blocker_genes() -> [f64; RoleAnfis::BLOCKER_GENE_COUNT] {
     let mut genes = [0.5_f64; RoleAnfis::BLOCKER_GENE_COUNT];
-
-    // Blocker Steering (45 genes): 6 MF genes + 39 free consequents.
-    genes[0] = 1.0;
-    genes[1] = 1.0;
-    genes[2] = 1.0;
-    genes[3] = 0.0;
-    genes[4] = 0.5;
-    genes[5] = 1.0;
-
-    for idx in 0..39 {
-        let triple = idx / 3;
-        let i0 = triple / 9;
-        let i1 = (triple / 3) % 3;
-        genes[6 + idx] = if i0 == 0 {
-            0.0
-        } else {
-            match i1 {
-                0 => 0.65,
-                2 => 0.35,
-                _ => 0.5,
-            }
-        };
-    }
+    init_default_steering_genes(&mut genes[..45]);
 
     // Blocker Thrust (36 genes = 9 MF genes + 27 consequents).
     let t_off = 45;

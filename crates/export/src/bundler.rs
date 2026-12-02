@@ -424,35 +424,11 @@ fn main() {
 
         for (pod_idx, cmd) in cmds {
             if pod_idx < 2 {
-                let pod = &sim_state.pods()[pod_idx];
-                let target = sim::Vec2::new(cmd.target_x as f64, cmd.target_y as f64);
-                let delta = target - pod.pos;
-                if delta.norm_sq() > 0.0 {
-                    let target_angle = delta.angle_deg();
-                    if !pod.has_oriented {
-                        my_angle_deg[pod_idx] = target_angle;
-                    } else {
-                        let diff = sim::wrap_deg_signed(target_angle - my_angle_deg[pod_idx]);
-                        my_angle_deg[pod_idx] = sim::wrap_deg_360(
-                            my_angle_deg[pod_idx] + diff.clamp(-sim::MAX_TURN_DEG, sim::MAX_TURN_DEG),
-                        );
-                    }
-                }
-                if shield_cooldown[pod_idx] > 0 {
-                    shield_cooldown[pod_idx] -= 1;
-                } else {
-                    match cmd.action {
-                        sim::Action::Thrust(_) => {}
-                        sim::Action::Boost => {
-                            if !boost_used[pod_idx] {
-                                boost_used[pod_idx] = true;
-                            }
-                        }
-                        sim::Action::Shield => {
-                            shield_cooldown[pod_idx] = sim::SHIELD_LOCKOUT_TURNS;
-                        }
-                    }
-                }
+                let mut next_pod = sim_state.pods()[pod_idx].clone();
+                sim::SimState::rotate_and_thrust(&mut next_pod, &cmd);
+                my_angle_deg[pod_idx] = next_pod.angle_deg;
+                boost_used[pod_idx] = next_pod.boost_used;
+                shield_cooldown[pod_idx] = next_pod.shield_cooldown;
             }
             match cmd.action {
                 sim::Action::Thrust(t) => {

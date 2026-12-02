@@ -121,16 +121,46 @@ enum TrackArchetype {
     Scatter,
 }
 
+#[derive(Debug, Clone, Copy)]
+struct TrackBounds {
+    min_x: f64,
+    max_x: f64,
+    min_y: f64,
+    max_y: f64,
+}
+
+impl TrackBounds {
+    fn arena_safe() -> Self {
+        Self {
+            min_x: SAFE_MARGIN_X,
+            max_x: ARENA_WIDTH - SAFE_MARGIN_X,
+            min_y: SAFE_MARGIN_Y,
+            max_y: ARENA_HEIGHT - SAFE_MARGIN_Y,
+        }
+    }
+
+    fn clamp_int_point(self, x: f64, y: f64) -> Vec2 {
+        Vec2::new(
+            x.clamp(self.min_x, self.max_x).round(),
+            y.clamp(self.min_y, self.max_y).round(),
+        )
+    }
+
+    fn sample_point(self, rng: &mut Xorshift64) -> Vec2 {
+        Vec2::new(
+            rng.gen_range_f64(self.min_x, self.max_x).round(),
+            rng.gen_range_f64(self.min_y, self.max_y).round(),
+        )
+    }
+}
+
 fn generate_track_with_rng(
     rng: &mut Xorshift64,
     num_checkpoints: usize,
     laps: usize,
     archetype: TrackArchetype,
 ) -> Track {
-    let min_x = SAFE_MARGIN_X;
-    let max_x = ARENA_WIDTH - SAFE_MARGIN_X;
-    let min_y = SAFE_MARGIN_Y;
-    let max_y = ARENA_HEIGHT - SAFE_MARGIN_Y;
+    let bounds = TrackBounds::arena_safe();
     let cx = ARENA_WIDTH * 0.5;
     let cy = ARENA_HEIGHT * 0.5;
 
@@ -146,15 +176,8 @@ fn generate_track_with_rng(
                     + rng.gen_range_f64(-0.22, 0.22);
                 let rx = rng.gen_range_f64(3600.0, 6200.0);
                 let ry = rng.gen_range_f64(1800.0, 2900.0);
-                let cand = clamp_int_point(
-                    cx + rx * angle.cos(),
-                    cy + ry * angle.sin(),
-                    min_x,
-                    max_x,
-                    min_y,
-                    max_y,
-                );
-                push_valid_or_fallback(rng, &mut cps, cand, min_x, max_x, min_y, max_y);
+                let cand = bounds.clamp_int_point(cx + rx * angle.cos(), cy + ry * angle.sin());
+                push_valid_or_fallback(rng, &mut cps, cand, bounds);
             }
         }
         TrackArchetype::FigureEight => {
@@ -163,15 +186,8 @@ fn generate_track_with_rng(
                 let t = phase + (i as f64) * core::f64::consts::TAU / (num_checkpoints as f64);
                 let rx = rng.gen_range_f64(4800.0, 6000.0);
                 let ry = rng.gen_range_f64(2200.0, 2800.0);
-                let cand = clamp_int_point(
-                    cx + rx * t.sin(),
-                    cy + ry * (2.0 * t).sin(),
-                    min_x,
-                    max_x,
-                    min_y,
-                    max_y,
-                );
-                push_valid_or_fallback(rng, &mut cps, cand, min_x, max_x, min_y, max_y);
+                let cand = bounds.clamp_int_point(cx + rx * t.sin(), cy + ry * (2.0 * t).sin());
+                push_valid_or_fallback(rng, &mut cps, cand, bounds);
             }
         }
         TrackArchetype::HairpinSprint => {
@@ -181,14 +197,14 @@ fn generate_track_with_rng(
                 let side = if i % 2 == 0 { -1.0 } else { 1.0 };
                 let x = cx + flip_x * side * rng.gen_range_f64(3200.0, 6000.0);
                 let y = cy + rng.gen_range_f64(-2700.0, 2700.0);
-                let cand = clamp_int_point(x, y, min_x, max_x, min_y, max_y);
-                push_valid_or_fallback(rng, &mut cps, cand, min_x, max_x, min_y, max_y);
+                let cand = bounds.clamp_int_point(x, y);
+                push_valid_or_fallback(rng, &mut cps, cand, bounds);
             }
         }
         TrackArchetype::Scatter => {
             for _ in 0..num_checkpoints {
-                let cand = sample_point(rng, min_x, max_x, min_y, max_y);
-                push_valid_or_fallback(rng, &mut cps, cand, min_x, max_x, min_y, max_y);
+                let cand = bounds.sample_point(rng);
+                push_valid_or_fallback(rng, &mut cps, cand, bounds);
             }
         }
     }
@@ -196,28 +212,11 @@ fn generate_track_with_rng(
     Track::new(cps, laps)
 }
 
-fn clamp_int_point(x: f64, y: f64, min_x: f64, max_x: f64, min_y: f64, max_y: f64) -> Vec2 {
-    Vec2::new(
-        x.clamp(min_x, max_x).round(),
-        y.clamp(min_y, max_y).round(),
-    )
-}
-
-fn sample_point(rng: &mut Xorshift64, min_x: f64, max_x: f64, min_y: f64, max_y: f64) -> Vec2 {
-    Vec2::new(
-        rng.gen_range_f64(min_x, max_x).round(),
-        rng.gen_range_f64(min_y, max_y).round(),
-    )
-}
-
 fn push_valid_or_fallback(
     rng: &mut Xorshift64,
     cps: &mut Vec<Vec2>,
     initial: Vec2,
-    min_x: f64,
-    max_x: f64,
-    min_y: f64,
-    max_y: f64,
+    bounds: TrackBounds,
 ) {
     if is_far_enough(cps, initial, MIN_CP_SPACING) {
         cps.push(initial);
@@ -225,7 +224,7 @@ fn push_valid_or_fallback(
     }
 
     for _ in 0..256 {
-        let cand = sample_point(rng, min_x, max_x, min_y, max_y);
+        let cand = bounds.sample_point(rng);
         if is_far_enough(cps, cand, MIN_CP_SPACING) {
             cps.push(cand);
             return;
@@ -237,8 +236,8 @@ fn push_valid_or_fallback(
     let mut best_min_dist = -1.0;
     for gx in 0..10 {
         for gy in 0..6 {
-            let x = (min_x + (max_x - min_x) * (gx as f64) / 9.0).round();
-            let y = (min_y + (max_y - min_y) * (gy as f64) / 5.0).round();
+            let x = (bounds.min_x + (bounds.max_x - bounds.min_x) * (gx as f64) / 9.0).round();
+            let y = (bounds.min_y + (bounds.max_y - bounds.min_y) * (gy as f64) / 5.0).round();
             let cand = Vec2::new(x, y);
             let min_d = cps
                 .iter()

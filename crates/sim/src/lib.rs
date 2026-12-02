@@ -6,7 +6,7 @@ pub mod vec2;
 
 pub use physics::{
     Action, CheckpointCrossing, CollisionEvent, FinishReason, MatchConfig, MatchStatus,
-    PodCommand, PodState, SimState, StepEvents, StepResult, ARENA_HEIGHT, ARENA_WIDTH,
+    PodCommand, PodState, SimState, TurnEvents, TurnResult, ARENA_HEIGHT, ARENA_WIDTH,
     BOOST_THRUST, CHECKPOINT_RADIUS, DEFAULT_LAPS, FRICTION, MAX_THRUST, MAX_TURN_DEG, MIN_IMPULSE,
     POD_RADIUS, SHIELD_LOCKOUT_TURNS, SHIELD_MASS, TIMEOUT_TURNS,
 };

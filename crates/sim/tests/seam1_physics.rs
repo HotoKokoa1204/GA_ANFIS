@@ -17,7 +17,7 @@ fn turn0_unrestricted_y_down_rotation_and_truncation_order() {
 
     // Turn 0: target straight down (5000, 10000) -> 90 deg in Y-down coordinates.
     let cmd0 = PodCommand::new(5000, 10000, Action::Thrust(10));
-    let res0 = sim.step(&[cmd0]);
+    let res0 = sim.advance_turn(&[cmd0]);
     assert!(res0.events.collisions.is_empty());
 
     let p0 = &sim.pods()[0];
@@ -28,7 +28,7 @@ fn turn0_unrestricted_y_down_rotation_and_truncation_order() {
 
     // Turn 1: target right (10000, 5010) -> 0 deg, clamped by -18 deg from 90 -> 72 deg.
     let cmd1 = PodCommand::new(10000, 5010, Action::Thrust(0));
-    sim.step(&[cmd1]);
+    sim.advance_turn(&[cmd1]);
 
     let p1 = &sim.pods()[0];
     assert!((p1.angle_deg - 72.0).abs() < 1e-9, "Turn 1 must clamp rotation to -18 deg -> 72 deg, got {}", p1.angle_deg);
@@ -52,7 +52,7 @@ fn continuous_sub_turn_elastic_collision() {
     pod1.has_oriented = true;
 
     let mut sim = SimState::from_pods(track, vec![pod0, pod1], MatchConfig::default());
-    let res = sim.step(&[
+    let res = sim.advance_turn(&[
         PodCommand::new(10000, 5000, Action::Thrust(0)),
         PodCommand::new(0, 5000, Action::Thrust(0)),
     ]);
@@ -83,7 +83,7 @@ fn collision_applies_minimum_impulse_120() {
     pod1.has_oriented = true;
 
     let mut sim = SimState::from_pods(track, vec![pod0, pod1], MatchConfig::default());
-    let res = sim.step(&[
+    let res = sim.advance_turn(&[
         PodCommand::new(10000, 5000, Action::Thrust(0)),
         PodCommand::new(0, 5000, Action::Thrust(0)),
     ]);
@@ -108,29 +108,29 @@ fn shield_zero_thrust_on_activation_and_exact_3_turn_lockout() {
     let mut sim = SimState::from_pods(track, vec![pod], MatchConfig::default());
 
     // Activation turn (Turn 0): 0 thrust, cooldown becomes 3.
-    sim.step(&[PodCommand::new(5000, 5000, Action::Shield)]);
+    sim.advance_turn(&[PodCommand::new(5000, 5000, Action::Shield)]);
     assert_eq!(sim.pods()[0].pos, Vec2::new(1000.0, 5000.0));
     assert_eq!(sim.pods()[0].vel, Vec2::ZERO);
     assert_eq!(sim.pods()[0].shield_cooldown, 3);
 
     // Lockout turn 1/3: Thrust(100) ignored.
-    sim.step(&[PodCommand::new(5000, 5000, Action::Thrust(100))]);
+    sim.advance_turn(&[PodCommand::new(5000, 5000, Action::Thrust(100))]);
     assert_eq!(sim.pods()[0].vel, Vec2::ZERO);
     assert_eq!(sim.pods()[0].shield_cooldown, 2);
 
     // Lockout turn 2/3: Boost ignored and NOT consumed.
-    sim.step(&[PodCommand::new(5000, 5000, Action::Boost)]);
+    sim.advance_turn(&[PodCommand::new(5000, 5000, Action::Boost)]);
     assert_eq!(sim.pods()[0].vel, Vec2::ZERO);
     assert!(!sim.pods()[0].boost_used);
     assert_eq!(sim.pods()[0].shield_cooldown, 1);
 
     // Lockout turn 3/3: Thrust(100) ignored.
-    sim.step(&[PodCommand::new(5000, 5000, Action::Thrust(100))]);
+    sim.advance_turn(&[PodCommand::new(5000, 5000, Action::Thrust(100))]);
     assert_eq!(sim.pods()[0].vel, Vec2::ZERO);
     assert_eq!(sim.pods()[0].shield_cooldown, 0);
 
     // Turn 4: engine unlocked!
-    sim.step(&[PodCommand::new(5000, 5000, Action::Thrust(100))]);
+    sim.advance_turn(&[PodCommand::new(5000, 5000, Action::Thrust(100))]);
     assert_eq!(sim.pods()[0].pos, Vec2::new(1100.0, 5000.0));
     assert_eq!(sim.pods()[0].vel, Vec2::new(85.0, 0.0));
 }
@@ -150,7 +150,7 @@ fn shield_tenfold_collision_mass() {
     pod1.has_oriented = true;
 
     let mut sim = SimState::from_pods(track, vec![pod0, pod1], MatchConfig::default());
-    let res = sim.step(&[
+    let res = sim.advance_turn(&[
         PodCommand::new(10000, 5000, Action::Shield),
         PodCommand::new(0, 5000, Action::Thrust(0)),
     ]);
@@ -172,14 +172,14 @@ fn boost_single_use_650_impulse_and_exhaustion() {
     let mut sim = SimState::from_pods(track, vec![pod], MatchConfig::default());
 
     // First Boost: 650 impulse.
-    sim.step(&[PodCommand::new(14000, 5000, Action::Boost)]);
+    sim.advance_turn(&[PodCommand::new(14000, 5000, Action::Boost)]);
     assert!(sim.pods()[0].boost_used);
     assert_eq!(sim.pods()[0].pos, Vec2::new(1650.0, 5000.0));
     // (650 * 0.85).trunc() = 552.5 -> 552
     assert_eq!(sim.pods()[0].vel, Vec2::new(552.0, 0.0));
 
     // Second Boost: exhausted -> falls back to max normal thrust (100), NOT 650.
-    sim.step(&[PodCommand::new(14000, 5000, Action::Boost)]);
+    sim.advance_turn(&[PodCommand::new(14000, 5000, Action::Boost)]);
     // 1650 + 552 + 100 = 2302
     assert_eq!(sim.pods()[0].pos, Vec2::new(2302.0, 5000.0));
     // (652 * 0.85).trunc() = 554.2 -> 554
@@ -201,7 +201,7 @@ fn checkpoint_sub_turn_entry_fraction_t() {
     pod.has_oriented = true;
 
     let mut sim = SimState::from_pods(track, vec![pod], MatchConfig::default());
-    let res = sim.step(&[PodCommand::new(10000, 5000, Action::Thrust(0))]);
+    let res = sim.advance_turn(&[PodCommand::new(10000, 5000, Action::Thrust(0))]);
 
     assert_eq!(res.status, MatchStatus::Ongoing);
     assert_eq!(res.events.checkpoint_crossings.len(), 1);
@@ -228,7 +228,7 @@ fn three_lap_victory_detection_and_final_fraction() {
     for _ in 0..300 {
         let pod = &sim.pods()[0];
         let cp = track.checkpoints[pod.next_checkpoint_id];
-        let res = sim.step(&[PodCommand::new(cp.x as i32, cp.y as i32, Action::Thrust(100))]);
+        let res = sim.advance_turn(&[PodCommand::new(cp.x as i32, cp.y as i32, Action::Thrust(100))]);
         if let MatchStatus::Finished { .. } = res.status {
             final_res = Some(res);
             break;
@@ -267,11 +267,11 @@ fn timeout_100_turns_without_checkpoint_defeat_and_reset() {
     let mut sim = SimState::from_pods(track, vec![pod], MatchConfig::default());
 
     for t in 0..99 {
-        let res = sim.step(&[PodCommand::new(3000, 5000, Action::Thrust(0))]);
+        let res = sim.advance_turn(&[PodCommand::new(3000, 5000, Action::Thrust(0))]);
         assert_eq!(res.status, MatchStatus::Ongoing, "should not time out at turn {}", t);
     }
 
-    let res100 = sim.step(&[PodCommand::new(3000, 5000, Action::Thrust(0))]);
+    let res100 = sim.advance_turn(&[PodCommand::new(3000, 5000, Action::Thrust(0))]);
     assert_eq!(
         res100.status,
         MatchStatus::Finished {
@@ -301,7 +301,7 @@ fn timeout_100_turns_without_checkpoint_defeat_and_reset() {
             PodCommand::new(2000, 5000, Action::Thrust(0)),
             PodCommand::new(2000, 5000, Action::Thrust(0)),
         ];
-        let res = sim2.step(&cmds);
+        let res = sim2.advance_turn(&cmds);
         if matches!(res.status, MatchStatus::Finished { .. }) {
             outcome = res.status;
             break;

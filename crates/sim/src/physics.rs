@@ -115,7 +115,7 @@ pub struct CheckpointCrossing {
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
-pub struct StepEvents {
+pub struct TurnEvents {
     pub collisions: Vec<CollisionEvent>,
     pub checkpoint_crossings: Vec<CheckpointCrossing>,
 }
@@ -138,9 +138,9 @@ pub enum MatchStatus {
 }
 
 #[derive(Debug, Clone, PartialEq)]
-pub struct StepResult {
+pub struct TurnResult {
     pub turn: usize,
-    pub events: StepEvents,
+    pub events: TurnEvents,
     pub status: MatchStatus,
 }
 
@@ -242,13 +242,13 @@ impl SimState {
 
     /// Advances the simulation by one full turn: rotation, thrust/Boost/Shield,
     /// continuous sub-turn collisions & checkpoint crossings, rounding/truncation, and termination.
-    pub fn step(&mut self, commands: &[PodCommand]) -> StepResult {
+    pub fn advance_turn(&mut self, commands: &[PodCommand]) -> TurnResult {
         assert_eq!(commands.len(), self.pods.len(), "one command required per pod");
 
         if matches!(self.status, MatchStatus::Finished { .. }) {
-            return StepResult {
+            return TurnResult {
                 turn: self.turn,
-                events: StepEvents::default(),
+                events: TurnEvents::default(),
                 status: self.status,
             };
         }
@@ -257,7 +257,7 @@ impl SimState {
             Self::rotate_and_thrust(pod, cmd);
         }
 
-        let mut events = StepEvents::default();
+        let mut events = TurnEvents::default();
         self.resolve_continuous_movement(&mut events);
 
         for pod in &mut self.pods {
@@ -272,14 +272,14 @@ impl SimState {
         self.status = self.evaluate_status(turn, &events);
         self.turn += 1;
 
-        StepResult {
+        TurnResult {
             turn,
             events,
             status: self.status,
         }
     }
 
-    fn rotate_and_thrust(pod: &mut PodState, cmd: &PodCommand) {
+    pub fn rotate_and_thrust(pod: &mut PodState, cmd: &PodCommand) {
         let target = Vec2::new(cmd.target_x as f64, cmd.target_y as f64);
         let delta = target - pod.pos;
         if delta.norm_sq() > 0.0 {
@@ -319,23 +319,23 @@ impl SimState {
         pod.vel += dir * thrust;
     }
 
-    fn resolve_continuous_movement(&mut self, events: &mut StepEvents) {
-        const MAX_SUBSTEPS: usize = 64;
+    fn resolve_continuous_movement(&mut self, events: &mut TurnEvents) {
+        const MAX_SUBTURNS: usize = 64;
         let mut t = 0.0;
-        let mut substeps = 0;
+        let mut subturns = 0;
 
-        while t < 1.0 && substeps < MAX_SUBSTEPS {
-            substeps += 1;
+        while t < 1.0 && subturns < MAX_SUBTURNS {
+            subturns += 1;
             let remaining = 1.0 - t;
             let earliest = self.find_earliest_collision(remaining);
-            let step = earliest.map_or(remaining, |(dt, _, _)| dt);
+            let dt = earliest.map_or(remaining, |(col_dt, _, _)| col_dt);
 
-            self.check_checkpoint_crossings(t, step, events);
+            self.check_checkpoint_crossings(t, dt, events);
 
             for pod in &mut self.pods {
-                pod.pos += pod.vel * step;
+                pod.pos += pod.vel * dt;
             }
-            t += step;
+            t += dt;
 
             if let Some((_, i, j)) = earliest {
                 let col_event = Self::bounce_pods(&mut self.pods, i, j, t);
@@ -346,7 +346,7 @@ impl SimState {
         }
     }
 
-    fn check_checkpoint_crossings(&mut self, t_start: f64, step: f64, events: &mut StepEvents) {
+    fn check_checkpoint_crossings(&mut self, t_start: f64, dt: f64, events: &mut TurnEvents) {
         let num_cps = self.track.checkpoints.len();
         for (idx, pod) in self.pods.iter_mut().enumerate() {
             let mut s_cur = 0.0;
@@ -354,7 +354,7 @@ impl SimState {
             for _ in 0..num_cps {
                 let cp = self.track.checkpoints[pod.next_checkpoint_id];
                 let pos_at_s = pod.pos + pod.vel * s_cur;
-                if let Some(ds) = time_to_enter_checkpoint(pos_at_s, pod.vel, cp, step - s_cur) {
+                if let Some(ds) = time_to_enter_checkpoint(pos_at_s, pod.vel, cp, dt - s_cur) {
                     let s_hit = s_cur + ds;
                     let cp_id = pod.next_checkpoint_id;
                     pod.passed_checkpoints += 1;
@@ -374,7 +374,7 @@ impl SimState {
         }
     }
 
-    fn evaluate_status(&mut self, turn: usize, events: &StepEvents) -> MatchStatus {
+    fn evaluate_status(&mut self, turn: usize, events: &TurnEvents) -> MatchStatus {
         let target_cps = self.track.total_checkpoints();
         let mut earliest_finish: Option<(f64, usize)> = None;
         for crossing in &events.checkpoint_crossings {
@@ -500,9 +500,7 @@ impl SimState {
     }
 }
 
-fn time_to_collision(a: &PodState, b: &PodState, max_dt: f64) -> Option<f64> {
-    let dp = a.pos - b.pos;
-    let dv = a.vel - b.vel;
+fn solve_approach_quadratic(dp: Vec2, dv: Vec2, radius: f64, max_dt: f64) -> Option<f64> {
     let prod = dp.dot(dv);
     if prod >= 0.0 {
         return None;
@@ -511,8 +509,7 @@ fn time_to_collision(a: &PodState, b: &PodState, max_dt: f64) -> Option<f64> {
     if a_coeff <= 1e-12 {
         return None;
     }
-    let r = 2.0 * POD_RADIUS;
-    let c_coeff = dp.norm_sq() - r * r;
+    let c_coeff = dp.norm_sq() - radius * radius;
     if c_coeff <= 0.0 {
         return Some(0.0);
     }
@@ -528,29 +525,14 @@ fn time_to_collision(a: &PodState, b: &PodState, max_dt: f64) -> Option<f64> {
     }
 }
 
+fn time_to_collision(a: &PodState, b: &PodState, max_dt: f64) -> Option<f64> {
+    solve_approach_quadratic(a.pos - b.pos, a.vel - b.vel, 2.0 * POD_RADIUS, max_dt)
+}
+
 fn time_to_enter_checkpoint(pos: Vec2, vel: Vec2, cp: Vec2, max_dt: f64) -> Option<f64> {
     let dp = pos - cp;
-    let r_sq = CHECKPOINT_RADIUS * CHECKPOINT_RADIUS;
-    let c_coeff = dp.norm_sq() - r_sq;
-    if c_coeff <= 0.0 {
+    if dp.norm_sq() <= CHECKPOINT_RADIUS * CHECKPOINT_RADIUS {
         return Some(0.0);
     }
-    let prod = dp.dot(vel);
-    if prod >= 0.0 {
-        return None;
-    }
-    let v_sq = vel.norm_sq();
-    if v_sq <= 1e-12 {
-        return None;
-    }
-    let disc = prod * prod - v_sq * c_coeff;
-    if disc < 0.0 {
-        return None;
-    }
-    let dt = (-prod - disc.sqrt()) / v_sq;
-    if dt <= max_dt {
-        Some(dt.max(0.0))
-    } else {
-        None
-    }
+    solve_approach_quadratic(dp, vel, CHECKPOINT_RADIUS, max_dt)
 }

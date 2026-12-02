@@ -5,11 +5,11 @@ use std::sync::Mutex;
 
 use baselines::{MlpController, VectorHeuristicController, VectorHeuristicParams};
 use controller::{
-    unit_or_zero, AnfisController, BlockerFeatures, ContinuousControl, Controller, PodObservation,
-    RacerFeatures, Role, D_MAX, V_MAX,
+    control_features_for_role, unit_or_zero, AnfisController, BlockerFeatures, ContinuousControl,
+    Controller, PodObservation, RacerFeatures, Role, D_MAX, V_MAX,
 };
 use ga::Stage1Config;
-use sim::{MatchConfig, SimState, Track, Vec2, Xorshift64};
+use sim::{MatchConfig, PodState, SimState, Track, Vec2, Xorshift64};
 
 use crate::csv_export::write_csv_file;
 use crate::loader::{ExperimentError, ExperimentWeights};
@@ -105,42 +105,14 @@ where
     FR: Fn(RacerFeatures) -> ContinuousControl,
     FB: Fn(BlockerFeatures) -> ContinuousControl,
 {
-    let unrestricted_turn0 = !obs.pod().has_oriented;
-    match obs.role {
-        Role::Racer => {
-            let noisy = perturb_racer_features(obs.racer_features(), sigma, rng);
-            if unrestricted_turn0 {
-                let mut post_turn_f = noisy;
-                post_turn_f.theta_cp1_norm = 0.0;
-                let thrust = eval_racer(post_turn_f).thrust;
-                ContinuousControl {
-                    delta_angle_deg: noisy.theta_cp1_norm * 180.0,
-                    thrust,
-                }
-            } else {
-                eval_racer(noisy)
-            }
-        }
-        Role::Blocker => {
-            if let Some(bf) = obs.blocker_features() {
-                let noisy = perturb_blocker_features(bf, sigma, rng);
-                if unrestricted_turn0 {
-                    let mut post_turn_bf = noisy;
-                    post_turn_bf.theta_int_norm = 0.0;
-                    let thrust = eval_blocker(post_turn_bf).thrust;
-                    ContinuousControl {
-                        delta_angle_deg: noisy.theta_int_norm * 180.0,
-                        thrust,
-                    }
-                } else {
-                    eval_blocker(noisy)
-                }
-            } else {
-                let noisy = perturb_racer_features(obs.racer_features(), sigma, rng);
-                eval_racer(noisy)
-            }
-        }
-    }
+    control_features_for_role(
+        obs,
+        rng,
+        |r, rf| perturb_racer_features(rf, sigma, r),
+        |r, bf| perturb_blocker_features(bf, sigma, r),
+        eval_racer,
+        eval_blocker,
+    )
 }
 
 impl Controller for NoisyAnfisController<'_> {
@@ -201,21 +173,14 @@ impl NoisyVectorController {
             rng: Mutex::new(GaussianRng::new(seed)),
         }
     }
-}
 
-impl Controller for NoisyVectorController {
-    fn control_continuous(&self, obs: &PodObservation<'_>) -> ContinuousControl {
-        if !self.sigma.is_finite() || self.sigma <= 0.0 {
-            return self.inner.control_continuous(obs);
-        }
-        let mut rng = self.rng.lock().expect("noise rng lock poisoned");
+    fn racer_control(&self, obs: &PodObservation<'_>, rng: &mut GaussianRng) -> ContinuousControl {
         let pod = obs.pod();
         let to_cp1 = obs.cp1() - pod.pos;
         let dir_cp1 = unit_or_zero(to_cp1);
         let raw_v_parallel_norm = (dir_cp1.dot(pod.vel) / V_MAX).clamp(-1.0, 1.0);
-        let noisy_v_parallel_norm =
-            (raw_v_parallel_norm + self.sigma * rng.next_standard_normal()).clamp(-1.0, 1.0);
-        let noisy = perturb_racer_features(obs.racer_features(), self.sigma, &mut rng);
+        let noisy_v_parallel_norm = noisy_scalar(raw_v_parallel_norm, -1.0, 1.0, self.sigma, rng);
+        let noisy = perturb_racer_features(obs.racer_features(), self.sigma, rng);
 
         // Reconstruct an equivalent local observation from the clamped noisy measurements.
         let angle_cp1 = noisy.theta_cp1_norm * PI;
@@ -236,6 +201,56 @@ impl Controller for NoisyVectorController {
         let sim = SimState::from_pods(track, vec![noisy_pod], MatchConfig::default());
         let noisy_obs = PodObservation::new(&sim, 0, Role::Racer);
         self.inner.racer_control(&noisy_obs)
+    }
+
+    fn blocker_control(
+        &self,
+        obs: &PodObservation<'_>,
+        bf: BlockerFeatures,
+        rng: &mut GaussianRng,
+    ) -> ContinuousControl {
+        let pod = obs.pod();
+        let noisy = perturb_blocker_features(bf, self.sigma, rng);
+
+        // Reconstruct local Blocker observation from clamped noisy BlockerFeatures.
+        let angle_int = noisy.theta_int_norm * PI;
+        let dist_int = (noisy.d_int_norm * D_MAX).max(1.0);
+        let intercept = Vec2::new(angle_int.cos(), angle_int.sin()) * dist_int;
+
+        let mut noisy_pod = pod.clone();
+        noisy_pod.id = 0;
+        noisy_pod.team = 0;
+        noisy_pod.pos = Vec2::ZERO;
+        noisy_pod.vel = Vec2::ZERO;
+        noisy_pod.angle_deg = 0.0;
+        noisy_pod.next_checkpoint_id = 0;
+
+        let noisy_opp = PodState::new(0, 1, intercept, 0);
+        let track = Track::new(vec![intercept, intercept + Vec2::new(2_000.0, 0.0)], 1);
+        let sim = SimState::from_pods(track, vec![noisy_pod, noisy_opp], MatchConfig::default());
+        let noisy_obs = PodObservation::new(&sim, 0, Role::Blocker);
+        self.inner.blocker_control(&noisy_obs)
+    }
+}
+
+fn noisy_scalar(val: f64, lo: f64, hi: f64, sigma: f64, rng: &mut GaussianRng) -> f64 {
+    let perturbed = if !sigma.is_finite() || sigma <= 0.0 {
+        val
+    } else {
+        val + sigma * rng.next_standard_normal()
+    };
+    perturbed.clamp(lo, hi)
+}
+
+impl Controller for NoisyVectorController {
+    fn control_continuous(&self, obs: &PodObservation<'_>) -> ContinuousControl {
+        let mut rng = self.rng.lock().expect("noise rng lock poisoned");
+        if obs.role == Role::Blocker {
+            if let Some(bf) = obs.blocker_features() {
+                return self.blocker_control(obs, bf, &mut rng);
+            }
+        }
+        self.racer_control(obs, &mut rng)
     }
 }
 

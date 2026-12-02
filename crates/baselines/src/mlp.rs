@@ -1,7 +1,8 @@
 use core::fmt;
 
 use controller::{
-    BlockerFeatures, ContinuousControl, Controller, PodObservation, RacerFeatures, Role, RoleAnfis,
+    eval_role_turn0, BlockerFeatures, ContinuousControl, Controller, PodObservation,
+    RacerFeatures, RoleAnfis,
 };
 use sim::{MAX_THRUST, MAX_TURN_DEG};
 
@@ -383,40 +384,10 @@ impl MlpController {
 
 impl Controller for MlpController {
     fn control_continuous(&self, obs: &PodObservation<'_>) -> ContinuousControl {
-        let unrestricted_turn0 = !obs.pod().has_oriented;
-        match obs.role {
-            Role::Racer => {
-                let f = obs.racer_features();
-                if unrestricted_turn0 {
-                    let mut post_turn_f = f;
-                    post_turn_f.theta_cp1_norm = 0.0;
-                    let thrust = self.evaluate_racer_features(post_turn_f).thrust;
-                    ContinuousControl {
-                        delta_angle_deg: f.theta_cp1_norm * 180.0,
-                        thrust,
-                    }
-                } else {
-                    self.evaluate_racer_features(f)
-                }
-            }
-            Role::Blocker => {
-                if let Some(bf) = obs.blocker_features() {
-                    if unrestricted_turn0 {
-                        let mut post_turn_bf = bf;
-                        post_turn_bf.theta_int_norm = 0.0;
-                        let thrust = self.evaluate_blocker_features(post_turn_bf).thrust;
-                        ContinuousControl {
-                            delta_angle_deg: bf.theta_int_norm * 180.0,
-                            thrust,
-                        }
-                    } else {
-                        self.evaluate_blocker_features(bf)
-                    }
-                } else {
-                    let f = obs.racer_features();
-                    self.evaluate_racer_features(f)
-                }
-            }
-        }
+        eval_role_turn0(
+            obs,
+            |rf| self.evaluate_racer_features(rf),
+            |bf| self.evaluate_blocker_features(bf),
+        )
     }
 }

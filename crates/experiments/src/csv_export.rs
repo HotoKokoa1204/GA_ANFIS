@@ -1,4 +1,5 @@
-use std::fmt::Write as _;
+use core::fmt::{self, Write as _};
+use core::str::FromStr;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -14,11 +15,94 @@ pub const DEFAULT_SURFACE_GRID_STEPS: usize = 41;
 /// Default sample count per axis for Ruspini membership function CSV curves.
 pub const DEFAULT_MF_SAMPLE_POINTS: usize = 101;
 
+/// Typed identifier for one of the four split low-dimensional Sugeno ANFIS modules.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum AnfisModuleKind {
+    RacerSteering,
+    RacerThrust,
+    BlockerSteering,
+    BlockerThrust,
+}
+
+impl AnfisModuleKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::RacerSteering => "racer_steering",
+            Self::RacerThrust => "racer_thrust",
+            Self::BlockerSteering => "blocker_steering",
+            Self::BlockerThrust => "blocker_thrust",
+        }
+    }
+
+    pub const fn axis_names(self) -> &'static [&'static str] {
+        match self {
+            Self::RacerSteering => &[
+                "theta_cp1_norm",
+                "v_perp_norm",
+                "theta_next_norm",
+                "d_cp1_norm",
+            ],
+            Self::RacerThrust => &[
+                "abs_theta_cp1_norm",
+                "d_cp1_norm",
+                "speed_norm",
+                "abs_theta_next_norm",
+            ],
+            Self::BlockerSteering => &[
+                "theta_int_norm",
+                "v_perp_rel_norm",
+                "theta_opp_cp_norm",
+                "d_int_norm",
+            ],
+            Self::BlockerThrust => &["abs_theta_int_norm", "d_int_norm", "v_parallel_rel_norm"],
+        }
+    }
+
+    pub fn resolve(self, anfis: &AnfisController) -> Result<&SugenoAnfis, ExperimentError> {
+        match self {
+            Self::RacerSteering => Ok(&anfis.racer.steering),
+            Self::RacerThrust => Ok(&anfis.racer.thrust),
+            Self::BlockerSteering => anfis
+                .blocker
+                .as_ref()
+                .map(|b| &b.steering)
+                .ok_or_else(|| ExperimentError::InvalidConfig("blocker ANFIS is missing".to_string())),
+            Self::BlockerThrust => anfis
+                .blocker
+                .as_ref()
+                .map(|b| &b.thrust)
+                .ok_or_else(|| ExperimentError::InvalidConfig("blocker ANFIS is missing".to_string())),
+        }
+    }
+}
+
+impl fmt::Display for AnfisModuleKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for AnfisModuleKind {
+    type Err = ExperimentError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "racer_steering" | "racer-steering" => Ok(Self::RacerSteering),
+            "racer_thrust" | "racer-thrust" => Ok(Self::RacerThrust),
+            "blocker_steering" | "blocker-steering" => Ok(Self::BlockerSteering),
+            "blocker_thrust" | "blocker-thrust" => Ok(Self::BlockerThrust),
+            other => Err(ExperimentError::InvalidConfig(format!(
+                "unknown ANFIS module '{other}'"
+            ))),
+        }
+    }
+}
+
 /// Specification for sampling a 2D slice of a `<= 4`-input [`SugenoAnfis`] module.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SurfaceSliceSpec {
     pub file_stem: String,
-    pub module_name: String,
+    pub module: AnfisModuleKind,
     pub axis_x: usize,
     pub axis_x_name: String,
     pub x_min: f64,
@@ -117,7 +201,7 @@ pub fn export_anfis_surface_slice_csv(
 
 /// Renders all Ruspini membership function curves of a single [`SugenoAnfis`] module as CSV.
 pub fn render_module_mfs_csv(
-    module_name: &str,
+    module: AnfisModuleKind,
     axis_names: &[&str],
     anfis: &SugenoAnfis,
     mf_points: usize,
@@ -129,7 +213,7 @@ pub fn render_module_mfs_csv(
     }
     let mut out = String::with_capacity(anfis.spec().num_inputs() * mf_points * 72 + 80);
     out.push_str("module,axis,axis_name,mf_kind,term_count,x,mu0,mu1,mu2,mu_sum\n");
-    append_module_mf_rows(&mut out, module_name, axis_names, anfis, mf_points)?;
+    append_module_mf_rows(&mut out, module, axis_names, anfis, mf_points)?;
     Ok(out)
 }
 
@@ -146,49 +230,19 @@ pub fn render_anfis_mfs_csv(
     let mut out = String::with_capacity(16 * mf_points * 72 + 80);
     out.push_str("module,axis,axis_name,mf_kind,term_count,x,mu0,mu1,mu2,mu_sum\n");
 
-    append_module_mf_rows(
-        &mut out,
-        "racer_steering",
-        &[
-            "theta_cp1_norm",
-            "v_perp_norm",
-            "theta_next_norm",
-            "d_cp1_norm",
-        ],
-        &anfis.racer.steering,
-        mf_points,
-    )?;
-    append_module_mf_rows(
-        &mut out,
-        "racer_thrust",
-        &[
-            "abs_theta_cp1_norm",
-            "d_cp1_norm",
-            "speed_norm",
-            "abs_theta_next_norm",
-        ],
-        &anfis.racer.thrust,
-        mf_points,
-    )?;
+    let mut modules = vec![AnfisModuleKind::RacerSteering, AnfisModuleKind::RacerThrust];
+    if anfis.blocker.is_some() {
+        modules.push(AnfisModuleKind::BlockerSteering);
+        modules.push(AnfisModuleKind::BlockerThrust);
+    }
 
-    if let Some(blocker) = &anfis.blocker {
+    for module_kind in modules {
+        let module = module_kind.resolve(anfis)?;
         append_module_mf_rows(
             &mut out,
-            "blocker_steering",
-            &[
-                "theta_int_norm",
-                "v_perp_rel_norm",
-                "theta_opp_cp_norm",
-                "d_int_norm",
-            ],
-            &blocker.steering,
-            mf_points,
-        )?;
-        append_module_mf_rows(
-            &mut out,
-            "blocker_thrust",
-            &["abs_theta_int_norm", "d_int_norm", "v_parallel_rel_norm"],
-            &blocker.thrust,
+            module_kind,
+            module_kind.axis_names(),
+            module,
             mf_points,
         )?;
     }
@@ -206,7 +260,7 @@ pub fn standard_surface_slices(has_blocker: bool) -> Vec<SurfaceSliceSpec> {
     let mut slices = vec![
         SurfaceSliceSpec {
             file_stem: "racer_steering_theta_cp1_vs_v_perp".to_string(),
-            module_name: "racer_steering".to_string(),
+            module: AnfisModuleKind::RacerSteering,
             axis_x: 0,
             axis_x_name: "theta_cp1_norm".to_string(),
             x_min: -1.0,
@@ -221,7 +275,7 @@ pub fn standard_surface_slices(has_blocker: bool) -> Vec<SurfaceSliceSpec> {
         },
         SurfaceSliceSpec {
             file_stem: "racer_steering_theta_next_vs_d_cp1".to_string(),
-            module_name: "racer_steering".to_string(),
+            module: AnfisModuleKind::RacerSteering,
             axis_x: 2,
             axis_x_name: "theta_next_norm".to_string(),
             x_min: -1.0,
@@ -236,7 +290,7 @@ pub fn standard_surface_slices(has_blocker: bool) -> Vec<SurfaceSliceSpec> {
         },
         SurfaceSliceSpec {
             file_stem: "racer_thrust_abs_theta_cp1_vs_d_cp1".to_string(),
-            module_name: "racer_thrust".to_string(),
+            module: AnfisModuleKind::RacerThrust,
             axis_x: 0,
             axis_x_name: "abs_theta_cp1_norm".to_string(),
             x_min: 0.0,
@@ -251,7 +305,7 @@ pub fn standard_surface_slices(has_blocker: bool) -> Vec<SurfaceSliceSpec> {
         },
         SurfaceSliceSpec {
             file_stem: "racer_thrust_d_cp1_vs_abs_theta_next".to_string(),
-            module_name: "racer_thrust".to_string(),
+            module: AnfisModuleKind::RacerThrust,
             axis_x: 1,
             axis_x_name: "d_cp1_norm".to_string(),
             x_min: 0.0,
@@ -270,7 +324,7 @@ pub fn standard_surface_slices(has_blocker: bool) -> Vec<SurfaceSliceSpec> {
         slices.extend([
             SurfaceSliceSpec {
                 file_stem: "blocker_steering_theta_int_vs_v_perp_rel".to_string(),
-                module_name: "blocker_steering".to_string(),
+                module: AnfisModuleKind::BlockerSteering,
                 axis_x: 0,
                 axis_x_name: "theta_int_norm".to_string(),
                 x_min: -1.0,
@@ -285,7 +339,7 @@ pub fn standard_surface_slices(has_blocker: bool) -> Vec<SurfaceSliceSpec> {
             },
             SurfaceSliceSpec {
                 file_stem: "blocker_steering_theta_opp_cp_vs_d_int".to_string(),
-                module_name: "blocker_steering".to_string(),
+                module: AnfisModuleKind::BlockerSteering,
                 axis_x: 2,
                 axis_x_name: "theta_opp_cp_norm".to_string(),
                 x_min: -1.0,
@@ -300,7 +354,7 @@ pub fn standard_surface_slices(has_blocker: bool) -> Vec<SurfaceSliceSpec> {
             },
             SurfaceSliceSpec {
                 file_stem: "blocker_thrust_abs_theta_int_vs_d_int".to_string(),
-                module_name: "blocker_thrust".to_string(),
+                module: AnfisModuleKind::BlockerThrust,
                 axis_x: 0,
                 axis_x_name: "abs_theta_int_norm".to_string(),
                 x_min: 0.0,
@@ -315,7 +369,7 @@ pub fn standard_surface_slices(has_blocker: bool) -> Vec<SurfaceSliceSpec> {
             },
             SurfaceSliceSpec {
                 file_stem: "blocker_thrust_d_int_vs_v_parallel_rel".to_string(),
-                module_name: "blocker_thrust".to_string(),
+                module: AnfisModuleKind::BlockerThrust,
                 axis_x: 1,
                 axis_x_name: "d_int_norm".to_string(),
                 x_min: 0.0,
@@ -352,7 +406,7 @@ pub fn export_interpretability_csvs(
     let mut surface_paths = Vec::with_capacity(slices.len());
 
     for slice in &slices {
-        let module = resolve_module(anfis, &slice.module_name)?;
+        let module = slice.module.resolve(anfis)?;
         let path = surfaces_dir.join(format!("{}.csv", slice.file_stem));
         export_anfis_surface_slice_csv(module, slice, grid_steps, &path)?;
         surface_paths.push(path);
@@ -364,32 +418,9 @@ pub fn export_interpretability_csvs(
     })
 }
 
-fn resolve_module<'a>(
-    anfis: &'a AnfisController,
-    module_name: &str,
-) -> Result<&'a SugenoAnfis, ExperimentError> {
-    match module_name {
-        "racer_steering" => Ok(&anfis.racer.steering),
-        "racer_thrust" => Ok(&anfis.racer.thrust),
-        "blocker_steering" => anfis
-            .blocker
-            .as_ref()
-            .map(|b| &b.steering)
-            .ok_or_else(|| ExperimentError::InvalidConfig("blocker ANFIS is missing".to_string())),
-        "blocker_thrust" => anfis
-            .blocker
-            .as_ref()
-            .map(|b| &b.thrust)
-            .ok_or_else(|| ExperimentError::InvalidConfig("blocker ANFIS is missing".to_string())),
-        other => Err(ExperimentError::InvalidConfig(format!(
-            "unknown ANFIS module '{other}'"
-        ))),
-    }
-}
-
 fn append_module_mf_rows(
     out: &mut String,
-    module_name: &str,
+    module: AnfisModuleKind,
     axis_names: &[&str],
     anfis: &SugenoAnfis,
     mf_points: usize,
@@ -401,6 +432,7 @@ fn append_module_mf_rows(
             axis_names.len()
         )));
     }
+    let module_name = module.as_str();
     let denom = (mf_points - 1) as f64;
     for (axis, (&mf, &axis_name)) in anfis
         .membership_functions()

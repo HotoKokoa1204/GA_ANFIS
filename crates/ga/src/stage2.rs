@@ -242,9 +242,9 @@ where
             commands[idx] = cmd;
         }
 
-        let step = state.step(&commands);
+        let turn_res = state.advance_turn(&commands);
         let pods = state.pods();
-        for col in &step.events.collisions {
+        for col in &turn_res.events.collisions {
             let ta = pods[col.pod_a].team;
             let tb = pods[col.pod_b].team;
             if ta == 0 && tb == 0 {
@@ -258,7 +258,7 @@ where
             }
         }
 
-        status = step.status;
+        status = turn_res.status;
         if matches!(status, MatchStatus::Finished { .. }) {
             break;
         }

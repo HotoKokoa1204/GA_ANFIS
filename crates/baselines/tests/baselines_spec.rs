@@ -274,7 +274,7 @@ fn mlp_controller_handles_zero_edge_cases_noisy_features_triggers_and_2v2_team_m
         for (idx, cmd) in team1.decide_team(&sim) {
             all_cmds[idx] = cmd;
         }
-        sim.step(&all_cmds);
+        sim.advance_turn(&all_cmds);
     }
     assert_eq!(sim.turn(), 20);
 }

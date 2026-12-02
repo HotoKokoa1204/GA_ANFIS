@@ -265,7 +265,7 @@ fn compiled_binary_achieves_turn_for_turn_parity_including_boost_shield_role_swa
 
             let opp_cmds = opp_team1.decide_team(&sim);
             let all_cmds = [sub_cmd0, sub_cmd1, opp_cmds[0].1, opp_cmds[1].1];
-            sim.step(&all_cmds);
+            sim.advance_turn(&all_cmds);
         }
 
         drop(child_in);
@@ -426,7 +426,7 @@ fn cli_exports_checkpoint_weights_and_racer_only_checkpoint_with_exact_parity() 
         assert_eq!(sub1, ref_cmds[1].1, "checkpoint parity pod1 turn {turn}");
 
         let opp_cmds = opp_team1.decide_team(&sim);
-        sim.step(&[sub0, sub1, opp_cmds[0].1, opp_cmds[1].1]);
+        sim.advance_turn(&[sub0, sub1, opp_cmds[0].1, opp_cmds[1].1]);
     }
     drop(child_in);
     assert!(child.wait().unwrap().success());

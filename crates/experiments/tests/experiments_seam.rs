@@ -6,15 +6,17 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use controller::{
     AnfisController, BlockerFeatures, Controller, PodObservation, RacerFeatures, Role, RoleAnfis,
 };
-use baselines::{MlpSpec, VectorHeuristicParams};
+use baselines::{MlpSpec, VectorHeuristicController, VectorHeuristicParams};
 use experiments::{
     export_interpretability_csvs, evaluate_noise_stress_suite, evaluate_unseen_suite,
     evaluate_unseen_tracks, evaluate_win_rate_matrix, perturb_blocker_features,
     perturb_racer_features, run_experiment_suite, ExperimentSuiteConfig, ExperimentWeights,
-    GaussianRng, NoiseStressConfig, UnseenBenchmarkConfig,
+    GaussianRng, NoiseStressConfig, NoisyVectorController, UnseenBenchmarkConfig,
 };
 use ga::{save_vector_params_json, Stage1Config, Stage2Config, WeightCheckpoint};
-use sim::{generate_training_tracks, generate_unseen_tracks, SimState};
+use sim::{
+    generate_training_tracks, generate_unseen_tracks, MatchConfig, PodState, SimState, Track, Vec2,
+};
 
 fn temp_dir(tag: &str) -> PathBuf {
     let nanos = SystemTime::now()
@@ -256,6 +258,80 @@ fn sensor_noise_clamps_perturbed_features_matches_at_zero_and_aggregates_mean_st
 
     let csv = noise_report.to_csv_string();
     assert!(csv.starts_with("model,noise_level,seed_count,completion_rate_mean,"));
+}
+
+#[test]
+fn noisy_vector_controller_supports_blocker_and_is_continuous_at_zero_sigma() {
+    let params = VectorHeuristicParams::default();
+    let base_ctrl = VectorHeuristicController::new(params);
+
+    // 1. Racer continuity at sigma == 0.0 vs tiny positive sigma even when d_cp1 > D_MAX (6000).
+    let track = Track::new(
+        vec![
+            Vec2::new(2000.0, 4500.0),
+            Vec2::new(12000.0, 4500.0),
+            Vec2::new(12000.0, 1500.0),
+        ],
+        3,
+    );
+    let mut racer_pod = PodState::new(0, 0, Vec2::new(2000.0, 4500.0), 1);
+    racer_pod.has_oriented = true;
+    racer_pod.angle_deg = 0.0;
+    racer_pod.vel = Vec2::new(0.0, 300.0);
+
+    let mut blocker_pod = PodState::new(1, 0, Vec2::new(2000.0, 4500.0), 1);
+    blocker_pod.has_oriented = true;
+    blocker_pod.angle_deg = 0.0;
+
+    // Opponent is straight down (+90 deg) from blocker, perpendicular to cp1 (0 deg).
+    let mut opp_pod = PodState::new(0, 1, Vec2::new(2000.0, 7500.0), 1);
+    opp_pod.has_oriented = true;
+    opp_pod.angle_deg = 90.0;
+    opp_pod.vel = Vec2::new(0.0, 100.0);
+
+    let sim = SimState::from_pods(
+        track,
+        vec![racer_pod, blocker_pod, opp_pod],
+        MatchConfig::default(),
+    );
+
+    let racer_obs = PodObservation::new(&sim, 0, Role::Racer);
+    let racer_zero = NoisyVectorController::new(params, 0.0, 101).control_continuous(&racer_obs);
+    let racer_eps = NoisyVectorController::new(params, 1e-12, 101).control_continuous(&racer_obs);
+    assert!(
+        (racer_zero.delta_angle_deg - racer_eps.delta_angle_deg).abs() < 1e-9,
+        "Racer 0% vs eps discontinuity: zero={racer_zero:?}, eps={racer_eps:?}"
+    );
+    assert_eq!(racer_zero.thrust, racer_eps.thrust);
+
+    // 2. Blocker support at sigma == 0.0, continuity at sigma -> 0+, and genuine Blocker control at sigma > 0.
+    let blocker_obs = PodObservation::new(&sim, 1, Role::Blocker);
+    let expected_blocker = base_ctrl.control_continuous(&blocker_obs);
+    assert!(expected_blocker.delta_angle_deg > 17.0);
+
+    let blocker_zero = NoisyVectorController::new(params, 0.0, 101).control_continuous(&blocker_obs);
+    assert!(
+        (blocker_zero.delta_angle_deg - expected_blocker.delta_angle_deg).abs() < 1e-9,
+        "Blocker at sigma=0 should match base blocker_control"
+    );
+    assert_eq!(blocker_zero.thrust, expected_blocker.thrust);
+
+    let blocker_eps = NoisyVectorController::new(params, 1e-12, 101).control_continuous(&blocker_obs);
+    assert!(
+        (blocker_zero.delta_angle_deg - blocker_eps.delta_angle_deg).abs() < 1e-9,
+        "Blocker 0% vs eps discontinuity: zero={blocker_zero:?}, eps={blocker_eps:?}"
+    );
+    assert_eq!(blocker_zero.thrust, blocker_eps.thrust);
+
+    let blocker_noisy_a =
+        NoisyVectorController::new(params, 0.10, 101).control_continuous(&blocker_obs);
+    let blocker_noisy_b =
+        NoisyVectorController::new(params, 0.10, 202).control_continuous(&blocker_obs);
+    // Must steer toward opponent (+18 deg), NOT toward cp1 (~0 deg)!
+    assert!(
+        blocker_noisy_a.delta_angle_deg > 10.0 && blocker_noisy_b.delta_angle_deg > 10.0,
+        "Blocker with sigma > 0 must track opponent intercept, got a={blocker_noisy_a:?}, b={blocker_noisy_b:?}"
+    );
 }
 
 #[test]

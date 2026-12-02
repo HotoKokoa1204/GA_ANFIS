@@ -172,7 +172,7 @@ pub fn evaluate_solo_tracks(controller: &VectorHeuristicController, tracks: &[Tr
             }
             let obs = PodObservation::new(&sim, 0, Role::Racer);
             let cmd = controller.decide(&obs);
-            sim.step(&[cmd]);
+            sim.advance_turn(&[cmd]);
         }
 
         match sim.status() {

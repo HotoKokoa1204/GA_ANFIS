@@ -10,7 +10,7 @@ pub mod unseen;
 
 pub use csv_export::{
     export_anfis_surface_slice_csv, export_interpretability_csvs, render_anfis_mfs_csv,
-    render_module_mfs_csv, render_surface_slice_csv, standard_surface_slices,
+    render_module_mfs_csv, render_surface_slice_csv, standard_surface_slices, AnfisModuleKind,
     ExportedCsvManifest, SurfaceSliceSpec, DEFAULT_MF_SAMPLE_POINTS, DEFAULT_SURFACE_GRID_STEPS,
 };
 pub use loader::{

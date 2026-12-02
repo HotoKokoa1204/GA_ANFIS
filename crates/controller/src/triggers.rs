@@ -21,7 +21,8 @@ const LOOKAHEAD_PROJ_DIST: f64 = 8000.0;
 /// Applies the shared deterministic `Boost` / `Shield` trigger rules to a continuous-control
 /// `base_cmd` using exact 1-step `sim` collision lookahead.
 ///
-/// Assumes every other Pod maintains its current heading with `thrust = 100`.
+/// Assumes enemy Pods maintain their current heading with `thrust = 100` while allied Pods coast
+/// with `thrust = 0`.
 pub fn resolve_action(
     state: &SimState,
     pod_idx: usize,
@@ -33,20 +34,22 @@ pub fn resolve_action(
     let my_team = my_pod.team;
     let checkpoints = &state.track().checkpoints;
 
-    // 1-step lookahead simulation with our pod executing `base_cmd` and others holding heading at thrust 100.
+    // 1-step lookahead simulation: our pod executes `base_cmd`, enemies hold heading at thrust 100,
+    // and allied pods coast at thrust 0.
     let mut lookahead = state.clone();
     let mut cmds = Vec::with_capacity(pods.len());
     for (idx, pod) in pods.iter().enumerate() {
         if idx == pod_idx {
             cmds.push(base_cmd);
         } else {
-            cmds.push(maintain_heading_command(pod));
+            let thrust = if pod.team != my_team { MAX_THRUST } else { 0 };
+            cmds.push(maintain_heading_command(pod, thrust));
         }
     }
-    let step_res = lookahead.step(&cmds);
+    let turn_res = lookahead.advance_turn(&cmds);
 
     let mut max_enemy_rel_speed: Option<f64> = None;
-    for col in &step_res.events.collisions {
+    for col in &turn_res.events.collisions {
         let other_idx = if col.pod_a == pod_idx {
             col.pod_b
         } else if col.pod_b == pod_idx {
@@ -101,12 +104,12 @@ pub fn resolve_action(
 }
 
 #[inline]
-fn maintain_heading_command(pod: &PodState) -> PodCommand {
+fn maintain_heading_command(pod: &PodState, thrust: i32) -> PodCommand {
     let target = pod.pos + Vec2::from_angle_deg(pod.angle_deg) * LOOKAHEAD_PROJ_DIST;
     PodCommand::new(
         target.x.round() as i32,
         target.y.round() as i32,
-        Action::Thrust(MAX_THRUST),
+        Action::Thrust(thrust),
     )
 }
 
@@ -121,7 +124,7 @@ fn unshielded_collision_worsens_progress(
         vec![my_pod.clone()],
         state.config(),
     );
-    solo_sim.step(&[base_cmd]);
+    solo_sim.advance_turn(&[base_cmd]);
     let no_collision_pod = &solo_sim.pods()[0];
     compare_race_progress(
         after_collision_pod,

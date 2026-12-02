@@ -9,7 +9,8 @@ pub mod triggers;
 
 pub use anfis_controller::{AnfisController, RoleAnfis};
 pub use controller::{
-    project_pod_command, ContinuousControl, Controller, PodObservation, STEERING_PROJECTION_DIST,
+    control_features_for_role, eval_role_turn0, project_pod_command, ContinuousControl, Controller,
+    PodObservation, STEERING_PROJECTION_DIST,
 };
 pub use features::{
     blocker_intercept_point, extract_blocker_features, extract_racer_features, signed_angle_rad,

@@ -107,6 +107,89 @@ impl<'a> PodObservation<'a> {
     }
 }
 
+/// Evaluates a feature-based controller across `Role::Racer` and `Role::Blocker` (falling back
+/// to Racer features when no opponent Pod exists), applying Turn 0 unrestricted orientation
+/// (`!pod.has_oriented`) by snapping heading directly to the target before computing thrust.
+pub fn control_features_for_role<Ctx, PR, PB, FR, FB>(
+    obs: &PodObservation<'_>,
+    ctx: Ctx,
+    prepare_racer: PR,
+    prepare_blocker: PB,
+    eval_racer: FR,
+    eval_blocker: FB,
+) -> ContinuousControl
+where
+    PR: FnOnce(Ctx, RacerFeatures) -> RacerFeatures,
+    PB: FnOnce(Ctx, BlockerFeatures) -> BlockerFeatures,
+    FR: FnOnce(RacerFeatures) -> ContinuousControl,
+    FB: FnOnce(BlockerFeatures) -> ContinuousControl,
+{
+    let has_oriented = obs.pod().has_oriented;
+    if obs.role == Role::Blocker {
+        if let Some(bf) = obs.blocker_features() {
+            return eval_with_turn0(
+                has_oriented,
+                prepare_blocker(ctx, bf),
+                |f| f.theta_int_norm,
+                |f| f.theta_int_norm = 0.0,
+                eval_blocker,
+            );
+        }
+    }
+    eval_with_turn0(
+        has_oriented,
+        prepare_racer(ctx, obs.racer_features()),
+        |f| f.theta_cp1_norm,
+        |f| f.theta_cp1_norm = 0.0,
+        eval_racer,
+    )
+}
+
+/// Convenience wrapper around [`control_features_for_role`] when no feature pre-processing
+/// (such as sensor noise injection) is needed.
+#[inline]
+pub fn eval_role_turn0<FR, FB>(
+    obs: &PodObservation<'_>,
+    eval_racer: FR,
+    eval_blocker: FB,
+) -> ContinuousControl
+where
+    FR: FnOnce(RacerFeatures) -> ContinuousControl,
+    FB: FnOnce(BlockerFeatures) -> ContinuousControl,
+{
+    control_features_for_role(
+        obs,
+        (),
+        |(), rf| rf,
+        |(), bf| bf,
+        eval_racer,
+        eval_blocker,
+    )
+}
+
+#[inline]
+fn eval_with_turn0<T, F>(
+    has_oriented: bool,
+    mut features: T,
+    get_angle_norm: impl FnOnce(&T) -> f64,
+    zero_angle_norm: impl FnOnce(&mut T),
+    eval: F,
+) -> ContinuousControl
+where
+    F: FnOnce(T) -> ContinuousControl,
+{
+    if !has_oriented {
+        let delta_angle_deg = get_angle_norm(&features) * 180.0;
+        zero_angle_norm(&mut features);
+        ContinuousControl {
+            delta_angle_deg,
+            thrust: eval(features).thrust,
+        }
+    } else {
+        eval(features)
+    }
+}
+
 /// Projects a [`ContinuousControl`] into an integer `(target_x, target_y, Action::Thrust)` command,
 /// clamping `delta_angle_deg` to `[-18°, +18°]` once oriented (`pod.has_oriented == true`) and
 /// preserving unrestricted initial orientation on Turn `0` (`!pod.has_oriented`).

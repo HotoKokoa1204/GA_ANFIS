@@ -144,8 +144,8 @@ pub fn evaluate_solo_track<C: Controller>(
     for _ in 0..config.max_turns_per_track {
         let obs = PodObservation::new(&state, 0, Role::Racer);
         let cmd = controller.decide(&obs);
-        let step = state.step(&[cmd]);
-        status = step.status;
+        let turn_res = state.advance_turn(&[cmd]);
+        status = turn_res.status;
         if matches!(status, MatchStatus::Finished { .. }) {
             break;
         }

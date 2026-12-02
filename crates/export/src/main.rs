@@ -9,6 +9,7 @@ use export::{
 struct CliOptions {
     checkpoint: Option<PathBuf>,
     out: PathBuf,
+    allow_1v1_boost: bool,
     allow_1v1_shield: bool,
     help: bool,
 }
@@ -18,6 +19,7 @@ impl Default for CliOptions {
         Self {
             checkpoint: None,
             out: PathBuf::from("submission.rs"),
+            allow_1v1_boost: false,
             allow_1v1_shield: false,
             help: false,
         }
@@ -34,7 +36,8 @@ fn print_usage() {
          OPTIONS:\n\
          \t--checkpoint <PATH>  Load GA-ANFIS WeightCheckpoint JSON (defaults to built-in weights)\n\
          \t--out <PATH>         Output standalone .rs path (default: submission.rs)\n\
-         \t--1v1-shield         Allow SHIELD output in 1v1 mode (for Silver league; disabled by default for Wood/Bronze)\n\
+         \t--1v1-boost          Allow BOOST output in 1v1 mode (Wood 1 / Bronze / Silver)\n\
+         \t--1v1-shield         Allow SHIELD output in 1v1 mode (Silver league)\n\
          \t-h, --help           Show this help message"
     );
 }
@@ -63,6 +66,9 @@ where
                     .ok_or_else(|| "missing value for --out".to_string())?;
                 opts.out = PathBuf::from(path);
             }
+            "--1v1-boost" => {
+                opts.allow_1v1_boost = true;
+            }
             "--1v1-shield" => {
                 opts.allow_1v1_shield = true;
             }
@@ -87,6 +93,7 @@ fn run() -> Result<(), String> {
         &weights,
         &opts.out,
         BundleOptions {
+            allow_1v1_boost: opts.allow_1v1_boost,
             allow_1v1_shield: opts.allow_1v1_shield,
         },
     )

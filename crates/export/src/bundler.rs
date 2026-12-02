@@ -26,9 +26,13 @@ const CTRL_TRIGGERS: &str = include_str!("../../controller/src/triggers.rs");
 /// Options controlling optional behavior in the bundled single-file CodinGame submission.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct BundleOptions {
+    /// Whether `BOOST` commands may be emitted when running in 1v1 mode (Wood 1 / Bronze / Silver).
+    /// Disabled by default (`false`) so the same submission runs safely in Wood 3 and Wood 2
+    /// where `BOOST` is not yet unlocked; Gold/Legend 2v2 always enables `BOOST`.
+    pub allow_1v1_boost: bool,
     /// Whether `SHIELD` commands may be emitted when running in 1v1 mode (Silver league).
-    /// Disabled by default (`false`) so the same submission runs safely in Wood 3, Wood 2, and
-    /// Bronze leagues where `SHIELD` is not yet unlocked; Gold/Legend 2v2 always enables `SHIELD`.
+    /// Disabled by default (`false`) so the same submission runs safely in Wood 3 through Bronze
+    /// where `SHIELD` is not yet unlocked; Gold/Legend 2v2 always enables `SHIELD`.
     pub allow_1v1_shield: bool,
 }
 
@@ -297,6 +301,7 @@ fn try_char_literal_end(bytes: &[u8], start: usize) -> Option<usize> {
 }
 
 fn write_baked_weights(out: &mut String, weights: &TrainedWeights, options: BundleOptions) {
+    let _ = writeln!(out, "const ALLOW_1V1_BOOST: bool = {};", options.allow_1v1_boost);
     let _ = writeln!(out, "const ALLOW_1V1_SHIELD: bool = {};", options.allow_1v1_shield);
     let _ = writeln!(
         out,
@@ -649,9 +654,9 @@ fn run_1v1_loop<R: BufRead, W: Write>(
 
         let obs = controller::PodObservation::new(&sim_state, 0, controller::Role::Racer);
         let mut cmd = racer_ctrl.decide(&obs);
-        // Wood 3 sends 4 integers / 1 line per turn and rejects both BOOST and SHIELD.
+        // Gate 1v1 BOOST / SHIELD behind explicit flags so Wood 3/2/Bronze never reject commands.
         let is_wood3 = p1_nums.len() < 6 || has_opp_line == Some(false);
-        if is_wood3 && matches!(cmd.action, sim::Action::Boost) {
+        if (is_wood3 || !ALLOW_1V1_BOOST) && matches!(cmd.action, sim::Action::Boost) {
             cmd.action = sim::Action::Thrust(100);
         }
         if (is_wood3 || !ALLOW_1V1_SHIELD) && matches!(cmd.action, sim::Action::Shield) {

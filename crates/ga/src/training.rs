@@ -1,0 +1,458 @@
+use std::fmt::Write as _;
+use std::fs;
+use std::path::Path;
+
+use baselines::{
+    tune_vector_heuristic_on_tracks, MlpController, MlpSpec, VectorHeuristicParams,
+};
+use controller::{AnfisController, RoleAnfis};
+use sim::{generate_training_tracks, Track};
+
+use crate::checkpoint::{CheckpointError, WeightCheckpoint};
+use crate::engine::{AnfisRepair, GaConfig, NoopRepair};
+use crate::stage1::{evolve_stage1_racer_on_tracks, Stage1Config};
+use crate::stage2::{evolve_stage2_anfis_blocker, evolve_stage2_mlp_blocker, Stage2Config};
+
+/// Default 5 training seeds used for full multi-seed equal-budget runs.
+pub const DEFAULT_SEEDS: [u64; 5] = [1, 2, 3, 4, 5];
+
+/// Model family selection for [`run_training_suite`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ModelSelection {
+    Both,
+    AnfisOnly,
+    MlpOnly,
+}
+
+/// Full Stage 1 + Stage 2 multi-seed training configuration shared identically across GA-ANFIS and GA-MLP.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TrainingConfig {
+    pub stage1_ga: GaConfig,
+    pub stage2_ga: GaConfig,
+    pub stage1: Stage1Config,
+    pub stage2: Stage2Config,
+    pub seeds: Vec<u64>,
+    pub models: ModelSelection,
+}
+
+impl Default for TrainingConfig {
+    fn default() -> Self {
+        Self {
+            stage1_ga: GaConfig::default(),
+            stage2_ga: GaConfig::default(),
+            stage1: Stage1Config::default(),
+            stage2: Stage2Config::default(),
+            seeds: DEFAULT_SEEDS.to_vec(),
+            models: ModelSelection::Both,
+        }
+    }
+}
+
+/// Complete Stage 1 + Stage 2 result for a single `(model, seed)` run.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SeedRunResult {
+    pub model: String,
+    pub seed: u64,
+    pub stage1_fitness: f64,
+    pub stage1_evaluations: usize,
+    pub stage2_fitness: f64,
+    pub stage2_evaluations: usize,
+    pub stage1_checkpoint: WeightCheckpoint,
+    pub checkpoint: WeightCheckpoint,
+}
+
+/// Bundled multi-seed training output for GA-ANFIS, GA-MLP, and the tuned handcrafted baseline.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TrainingBundle {
+    pub tuned_vector_params: VectorHeuristicParams,
+    pub anfis_runs: Vec<SeedRunResult>,
+    pub mlp_runs: Vec<SeedRunResult>,
+}
+
+impl TrainingBundle {
+    pub fn best_anfis(&self) -> Option<&SeedRunResult> {
+        best_run(&self.anfis_runs)
+    }
+
+    pub fn best_mlp(&self) -> Option<&SeedRunResult> {
+        best_run(&self.mlp_runs)
+    }
+
+    /// Saves all per-seed and best [`WeightCheckpoint`] files, `vector_params.json`, and
+    /// `manifest.json` into `out_dir` for consumption by `experiments` and `export`.
+    pub fn save_to_dir(&self, out_dir: impl AsRef<Path>) -> Result<(), CheckpointError> {
+        let dir = out_dir.as_ref();
+        fs::create_dir_all(dir)?;
+
+        save_vector_params_json(&self.tuned_vector_params, dir.join("vector_params.json"))?;
+        save_model_runs(&self.anfis_runs, &dir.join("ga-anfis"))?;
+        save_model_runs(&self.mlp_runs, &dir.join("ga-mlp"))?;
+
+        let manifest = self.manifest_json();
+        fs::write(dir.join("manifest.json"), manifest)?;
+        Ok(())
+    }
+
+    fn manifest_json(&self) -> String {
+        let mut out = String::with_capacity(1024);
+        out.push_str("{\n");
+        let _ = writeln!(
+            out,
+            "  \"best_anfis_seed\": {},",
+            self.best_anfis()
+                .map_or_else(|| "null".to_string(), |r| r.seed.to_string())
+        );
+        let _ = writeln!(
+            out,
+            "  \"best_mlp_seed\": {},",
+            self.best_mlp()
+                .map_or_else(|| "null".to_string(), |r| r.seed.to_string())
+        );
+        out.push_str("  \"ga_anfis\": ");
+        write_runs_summary(&mut out, &self.anfis_runs);
+        out.push_str(",\n  \"ga_mlp\": ");
+        write_runs_summary(&mut out, &self.mlp_runs);
+        out.push_str("\n}\n");
+        out
+    }
+}
+
+fn best_run(runs: &[SeedRunResult]) -> Option<&SeedRunResult> {
+    runs.iter().min_by(|a, b| {
+        a.stage2_fitness
+            .total_cmp(&b.stage2_fitness)
+            .then_with(|| a.seed.cmp(&b.seed))
+    })
+}
+
+fn save_model_runs(runs: &[SeedRunResult], model_dir: &Path) -> Result<(), CheckpointError> {
+    if runs.is_empty() {
+        return Ok(());
+    }
+    fs::create_dir_all(model_dir)?;
+    for run in runs {
+        run.stage1_checkpoint
+            .save_to_path(model_dir.join(format!("stage1_seed_{}.json", run.seed)))?;
+        run.checkpoint
+            .save_to_path(model_dir.join(format!("seed_{}.json", run.seed)))?;
+    }
+    if let Some(best) = best_run(runs) {
+        best.checkpoint.save_to_path(model_dir.join("best.json"))?;
+    }
+    Ok(())
+}
+
+fn write_runs_summary(out: &mut String, runs: &[SeedRunResult]) {
+    out.push('[');
+    for (i, r) in runs.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        let _ = write!(
+            out,
+            "\n    {{\"seed\": {}, \"stage1_fitness\": {:?}, \"stage1_evaluations\": {}, \"stage2_fitness\": {:?}, \"stage2_evaluations\": {}}}",
+            r.seed, r.stage1_fitness, r.stage1_evaluations, r.stage2_fitness, r.stage2_evaluations
+        );
+    }
+    if !runs.is_empty() {
+        out.push_str("\n  ");
+    }
+    out.push(']');
+}
+
+/// Runs deterministic Stage 1 + Stage 2 GA-ANFIS evolution for a single `seed`.
+pub fn run_anfis_pipeline(
+    tracks: &[Track],
+    tuned_vector_params: VectorHeuristicParams,
+    config: &TrainingConfig,
+    seed: u64,
+) -> SeedRunResult {
+    let s1_ga = GaConfig {
+        seed,
+        ..config.stage1_ga.clone()
+    };
+    let s1_gen = s1_ga.generations;
+    let s1_res = evolve_stage1_racer_on_tracks(
+        tracks.to_vec(),
+        s1_ga,
+        config.stage1.clone(),
+        RoleAnfis::RACER_GENE_COUNT,
+        &AnfisRepair::racer(),
+        AnfisController::from_racer_genes,
+    );
+
+    let frozen_racer = AnfisController::from_racer_genes(&s1_res.best_genes)
+        .expect("evolved Stage 1 ANFIS Racer genes must decode cleanly");
+
+    let s2_ga = GaConfig {
+        seed: derive_stage2_seed(seed),
+        ..config.stage2_ga.clone()
+    };
+    let s2_gen = s2_ga.generations;
+    let s2_res = evolve_stage2_anfis_blocker(
+        tracks.to_vec(),
+        frozen_racer,
+        tuned_vector_params,
+        s2_ga,
+        config.stage2.clone(),
+    );
+
+    build_seed_result(
+        "ga-anfis",
+        seed,
+        s1_gen,
+        s1_res.best_fitness,
+        s1_res.total_evaluations,
+        s1_res.best_genes,
+        s2_gen,
+        s2_res.best_fitness,
+        s2_res.total_evaluations,
+        s2_res.best_genes,
+    )
+}
+
+/// Runs deterministic Stage 1 + Stage 2 GA-MLP evolution for a single `seed` under identical GA
+/// operators and evaluation budgets.
+pub fn run_mlp_pipeline(
+    tracks: &[Track],
+    tuned_vector_params: VectorHeuristicParams,
+    config: &TrainingConfig,
+    seed: u64,
+) -> SeedRunResult {
+    let s1_ga = GaConfig {
+        seed,
+        ..config.stage1_ga.clone()
+    };
+    let s1_gen = s1_ga.generations;
+    let s1_res = evolve_stage1_racer_on_tracks(
+        tracks.to_vec(),
+        s1_ga,
+        config.stage1.clone(),
+        MlpSpec::racer().gene_count(),
+        &NoopRepair,
+        MlpController::from_racer_genes,
+    );
+
+    let frozen_racer = MlpController::from_racer_genes(&s1_res.best_genes)
+        .expect("evolved Stage 1 MLP Racer genes must decode cleanly");
+
+    let s2_ga = GaConfig {
+        seed: derive_stage2_seed(seed),
+        ..config.stage2_ga.clone()
+    };
+    let s2_gen = s2_ga.generations;
+    let s2_res = evolve_stage2_mlp_blocker(
+        tracks.to_vec(),
+        frozen_racer,
+        tuned_vector_params,
+        s2_ga,
+        config.stage2.clone(),
+    );
+
+    build_seed_result(
+        "ga-mlp",
+        seed,
+        s1_gen,
+        s1_res.best_fitness,
+        s1_res.total_evaluations,
+        s1_res.best_genes,
+        s2_gen,
+        s2_res.best_fitness,
+        s2_res.total_evaluations,
+        s2_res.best_genes,
+    )
+}
+
+/// Runs the complete multi-seed equal-budget training suite on `tracks`.
+pub fn run_training_suite(tracks: &[Track], config: &TrainingConfig) -> TrainingBundle {
+    assert!(
+        !tracks.is_empty(),
+        "run_training_suite requires at least one track"
+    );
+    assert!(
+        !config.seeds.is_empty(),
+        "run_training_suite requires at least one seed"
+    );
+
+    let tuning = tune_vector_heuristic_on_tracks(tracks);
+    let tuned_vector_params = tuning.params;
+
+    let mut anfis_runs = Vec::new();
+    let mut mlp_runs = Vec::new();
+
+    for &seed in &config.seeds {
+        if matches!(config.models, ModelSelection::Both | ModelSelection::AnfisOnly) {
+            anfis_runs.push(run_anfis_pipeline(
+                tracks,
+                tuned_vector_params,
+                config,
+                seed,
+            ));
+        }
+        if matches!(config.models, ModelSelection::Both | ModelSelection::MlpOnly) {
+            mlp_runs.push(run_mlp_pipeline(tracks, tuned_vector_params, config, seed));
+        }
+    }
+
+    TrainingBundle {
+        tuned_vector_params,
+        anfis_runs,
+        mlp_runs,
+    }
+}
+
+/// Runs [`run_training_suite`] across the 12 shared `sim::generate_training_tracks()`.
+pub fn run_default_training_suite(config: &TrainingConfig) -> TrainingBundle {
+    let tracks = generate_training_tracks();
+    run_training_suite(&tracks, config)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_seed_result(
+    model: &str,
+    seed: u64,
+    s1_gen: usize,
+    s1_fitness: f64,
+    s1_evals: usize,
+    racer_genes: Vec<f64>,
+    s2_gen: usize,
+    s2_fitness: f64,
+    s2_evals: usize,
+    blocker_genes: Vec<f64>,
+) -> SeedRunResult {
+    let stage1_checkpoint = WeightCheckpoint {
+        model: model.to_string(),
+        stage: "stage1".to_string(),
+        seed,
+        generation: s1_gen,
+        evaluations: s1_evals,
+        fitness: s1_fitness,
+        racer_genes: racer_genes.clone(),
+        blocker_genes: None,
+    };
+    let checkpoint = WeightCheckpoint {
+        model: model.to_string(),
+        stage: "stage2".to_string(),
+        seed,
+        generation: s2_gen,
+        evaluations: s1_evals + s2_evals,
+        fitness: s2_fitness,
+        racer_genes,
+        blocker_genes: Some(blocker_genes),
+    };
+    SeedRunResult {
+        model: model.to_string(),
+        seed,
+        stage1_fitness: s1_fitness,
+        stage1_evaluations: s1_evals,
+        stage2_fitness: s2_fitness,
+        stage2_evaluations: s2_evals,
+        stage1_checkpoint,
+        checkpoint,
+    }
+}
+
+#[inline]
+const fn derive_stage2_seed(seed: u64) -> u64 {
+    seed ^ 0x9E37_79B9_7F4A_7C15
+}
+
+/// Saves tuned [`VectorHeuristicParams`] to JSON without external serialization crates.
+pub fn save_vector_params_json(
+    params: &VectorHeuristicParams,
+    path: impl AsRef<Path>,
+) -> Result<(), CheckpointError> {
+    let path = path.as_ref();
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)?;
+        }
+    }
+    let json = format!(
+        "{{\n  \"vel_comp_k\": {:?},\n  \"turn_full_angle_deg\": {:?},\n  \"turn_stop_angle_deg\": {:?},\n  \"brake_dist\": {:?},\n  \"corner_angle_deg\": {:?},\n  \"corner_min_thrust_factor\": {:?}\n}}\n",
+        params.vel_comp_k,
+        params.turn_full_angle_deg,
+        params.turn_stop_angle_deg,
+        params.brake_dist,
+        params.corner_angle_deg,
+        params.corner_min_thrust_factor,
+    );
+    fs::write(path, json)?;
+    Ok(())
+}
+
+/// Loads [`VectorHeuristicParams`] from a JSON file written by [`save_vector_params_json`].
+pub fn load_vector_params_json(
+    path: impl AsRef<Path>,
+) -> Result<VectorHeuristicParams, CheckpointError> {
+    let text = fs::read_to_string(path)?;
+    parse_vector_params_json(&text)
+}
+
+fn parse_vector_params_json(text: &str) -> Result<VectorHeuristicParams, CheckpointError> {
+    let trimmed = text.trim();
+    let inner = trimmed
+        .strip_prefix('{')
+        .and_then(|s| s.strip_suffix('}'))
+        .ok_or_else(|| CheckpointError::Parse("expected JSON object for VectorHeuristicParams".to_string()))?;
+
+    let mut params = VectorHeuristicParams::default();
+    let mut seen = [false; 6];
+    for entry in inner.split(',') {
+        let entry = entry.trim();
+        if entry.is_empty() {
+            continue;
+        }
+        let (k_raw, v_raw) = entry.split_once(':').ok_or_else(|| {
+            CheckpointError::Parse(format!("invalid key-value entry '{entry}'"))
+        })?;
+        let key = k_raw.trim().trim_matches('"');
+        let val: f64 = v_raw
+            .trim()
+            .parse()
+            .map_err(|e| CheckpointError::Parse(format!("invalid f64 for '{key}': {e}")))?;
+        if !val.is_finite() {
+            return Err(CheckpointError::Validation(format!(
+                "non-finite value for '{key}'"
+            )));
+        }
+        match key {
+            "vel_comp_k" => {
+                params.vel_comp_k = val;
+                seen[0] = true;
+            }
+            "turn_full_angle_deg" => {
+                params.turn_full_angle_deg = val;
+                seen[1] = true;
+            }
+            "turn_stop_angle_deg" => {
+                params.turn_stop_angle_deg = val;
+                seen[2] = true;
+            }
+            "brake_dist" => {
+                params.brake_dist = val;
+                seen[3] = true;
+            }
+            "corner_angle_deg" => {
+                params.corner_angle_deg = val;
+                seen[4] = true;
+            }
+            "corner_min_thrust_factor" => {
+                params.corner_min_thrust_factor = val;
+                seen[5] = true;
+            }
+            other => {
+                return Err(CheckpointError::Parse(format!(
+                    "unknown VectorHeuristicParams field '{other}'"
+                )));
+            }
+        }
+    }
+
+    if !seen.iter().all(|&s| s) {
+        return Err(CheckpointError::Parse(
+            "missing required field in VectorHeuristicParams JSON".to_string(),
+        ));
+    }
+    Ok(params)
+}

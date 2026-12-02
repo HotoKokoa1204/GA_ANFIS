@@ -22,6 +22,7 @@ struct CliOptions {
     max_turns: usize,
     models: ModelSelection,
     models_explicit: bool,
+    fuzzy_prior: bool,
     resume: Option<PathBuf>,
     out_dir: PathBuf,
     help: bool,
@@ -41,6 +42,7 @@ impl Default for CliOptions {
             max_turns: 600,
             models: ModelSelection::Both,
             models_explicit: false,
+            fuzzy_prior: false,
             resume: None,
             out_dir: PathBuf::from("artifacts/weights"),
             help: false,
@@ -66,6 +68,7 @@ fn print_usage() {
          \t--tracks <N>       Number of training tracks from 1..=12 (default: 12)\n\
          \t--max-turns <N>    Max turns per solo/2v2 match (default: 600)\n\
          \t--model <MODE>     Models to train: both | anfis | mlp (default: both)\n\
+         \t--fuzzy-prior      Seed Gen 0 with a physically valid ANFIS fuzzy rule prior\n\
          \t--resume <PATH>    Warm-start Stage 1 & Stage 2 from a saved WeightCheckpoint JSON\n\
          \t--out-dir <DIR>    Output directory for checkpoints (default: artifacts/weights)\n\
          \t-h, --help         Show this help message"
@@ -147,6 +150,9 @@ where
                     other => return Err(format!("invalid --model '{other}' (expected both|anfis|mlp)")),
                 };
                 opts.models_explicit = true;
+            }
+            "--fuzzy-prior" => {
+                opts.fuzzy_prior = true;
             }
             "--resume" => {
                 let raw = iter
@@ -246,6 +252,7 @@ fn run_cli() -> Result<(), String> {
         },
         seeds: opts.seeds,
         models,
+        fuzzy_prior: opts.fuzzy_prior,
         resume_anfis,
         resume_mlp,
     };

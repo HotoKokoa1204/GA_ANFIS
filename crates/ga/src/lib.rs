@@ -2,6 +2,7 @@
 
 pub mod checkpoint;
 pub mod engine;
+pub mod prior;
 pub mod stage1;
 pub mod stage2;
 pub mod training;
@@ -11,6 +12,7 @@ pub use engine::{
     AnfisRepair, Evaluator, GaConfig, GaEngine, GaResult, GeneRepair, GenerationStats,
     MutationKind, NoopRepair,
 };
+pub use prior::{blocker_fuzzy_prior_genes, racer_fuzzy_prior_genes};
 pub use stage1::{
     evaluate_solo_track, evolve_stage1_anfis_racer, evolve_stage1_racer,
     evolve_stage1_racer_on_tracks, evolve_stage1_racer_on_tracks_seeded,

@@ -625,3 +625,32 @@ fn incremental_training_saves_seed1_before_seed2_starts() {
 
     let _ = std::fs::remove_dir_all(&out_dir);
 }
+
+#[test]
+fn fuzzy_priors_decode_cleanly_and_turn_sharply_at_large_angles() {
+    let racer_genes = ga::racer_fuzzy_prior_genes();
+    let blocker_genes = ga::blocker_fuzzy_prior_genes();
+    assert_eq!(racer_genes.len(), controller::RoleAnfis::RACER_GENE_COUNT);
+    assert_eq!(blocker_genes.len(), controller::RoleAnfis::BLOCKER_GENE_COUNT);
+
+    let ctrl = controller::AnfisController::from_genes(&racer_genes, &blocker_genes).unwrap();
+    let track = sim::Track::new(
+        vec![
+            sim::Vec2::new(6503.0, 5791.0),
+            sim::Vec2::new(4501.0, 5984.0),
+            sim::Vec2::new(13517.0, 1974.0),
+        ],
+        3,
+    );
+    let mut pod = sim::PodState::new(0, 0, sim::Vec2::new(6098.0, 6189.0), 1);
+    pod.vel = sim::Vec2::new(275.0, -273.0);
+    pod.angle_deg = 315.3;
+    pod.has_oriented = true;
+    let mut sim_state = sim::SimState::from_pods(track, vec![pod], sim::MatchConfig::default());
+    sim_state.set_turn(7);
+
+    let obs = controller::PodObservation::new(&sim_state, 0, controller::Role::Racer);
+    let u = controller::Controller::control_continuous(&ctrl, &obs);
+    assert!(u.delta_angle_deg <= -17.5, "must turn sharply left at -127 deg, got {}", u.delta_angle_deg);
+    assert!(u.thrust <= 5.0, "must cut thrust when facing away at -127 deg, got {}", u.thrust);
+}

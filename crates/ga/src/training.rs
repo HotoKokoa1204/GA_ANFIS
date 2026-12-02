@@ -10,6 +10,7 @@ use sim::{generate_training_tracks, Track};
 
 use crate::checkpoint::{CheckpointError, WeightCheckpoint};
 use crate::engine::{AnfisRepair, GaConfig, GenerationStats, NoopRepair};
+use crate::prior::{blocker_fuzzy_prior_genes, racer_fuzzy_prior_genes};
 use crate::stage1::{evolve_stage1_racer_on_tracks_seeded, Stage1Config};
 use crate::stage2::{
     evolve_stage2_anfis_blocker_seeded, evolve_stage2_mlp_blocker_seeded, Stage2Config,
@@ -45,6 +46,7 @@ pub struct TrainingConfig {
     pub stage2: Stage2Config,
     pub seeds: Vec<u64>,
     pub models: ModelSelection,
+    pub fuzzy_prior: bool,
     pub resume_anfis: Option<WeightCheckpoint>,
     pub resume_mlp: Option<WeightCheckpoint>,
 }
@@ -58,6 +60,7 @@ impl Default for TrainingConfig {
             stage2: Stage2Config::default(),
             seeds: DEFAULT_SEEDS.to_vec(),
             models: ModelSelection::Both,
+            fuzzy_prior: false,
             resume_anfis: None,
             resume_mlp: None,
         }
@@ -240,7 +243,11 @@ pub fn run_anfis_pipeline_with_progress<P>(
 where
     P: FnMut(StageProgress<'_>),
 {
-    let (s1_seeds, s2_seeds) = resume_seeds(config.resume_anfis.as_ref());
+    let (mut s1_seeds, mut s2_seeds) = resume_seeds(config.resume_anfis.as_ref());
+    if config.fuzzy_prior {
+        s1_seeds.push(racer_fuzzy_prior_genes());
+        s2_seeds.push(blocker_fuzzy_prior_genes());
+    }
     let s1_ga = GaConfig {
         seed,
         ..config.stage1_ga.clone()

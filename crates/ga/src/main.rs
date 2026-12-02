@@ -5,12 +5,14 @@ use std::process;
 use std::time::Instant;
 
 use ga::{
-    run_training_suite_to_dir, GaConfig, ModelSelection, MutationKind, Stage1Config, Stage2Config,
-    StageProgress, TrainingConfig, WeightCheckpoint, DEFAULT_SEEDS,
+    run_training_suite_to_dir, GaConfig, ModelSelection, MutationKind, OptimizerKind,
+    Stage1Config, Stage2Config, StageProgress, TrainingConfig, WeightCheckpoint, DEFAULT_SEEDS,
 };
 use sim::{generate_augmented_training_tracks, generate_training_tracks};
 
 struct CliOptions {
+    optimizer: OptimizerKind,
+    max_evals: Option<usize>,
     pop: usize,
     gens: usize,
     stage1_pop: Option<usize>,
@@ -25,6 +27,9 @@ struct CliOptions {
     fuzzy_prior: bool,
     tight_hairpins: bool,
     blind_lap1: bool,
+    dynamic_tracks: bool,
+    rotate_every: usize,
+    hof: bool,
     eta_start: f64,
     eta_end: f64,
     stagnation: usize,
@@ -36,6 +41,8 @@ struct CliOptions {
 impl Default for CliOptions {
     fn default() -> Self {
         Self {
+            optimizer: OptimizerKind::Ga,
+            max_evals: None,
             pop: 64,
             gens: 50,
             stage1_pop: None,
@@ -50,6 +57,9 @@ impl Default for CliOptions {
             fuzzy_prior: false,
             tight_hairpins: false,
             blind_lap1: false,
+            dynamic_tracks: false,
+            rotate_every: 5,
+            hof: false,
             eta_start: 10.0,
             eta_end: 100.0,
             stagnation: 25,
@@ -68,6 +78,8 @@ fn print_usage() {
          \tga [OPTIONS]\n\
          \n\
          OPTIONS:\n\
+         \t--optimizer <MODE> Optimizer algorithm: ga | cmaes (default: ga)\n\
+         \t--max-evals <N>    Explicit evaluation budget per stage (default: pop * (gens + 1))\n\
          \t--pop <N>          Population size for Stage 1 & Stage 2 (default: 64)\n\
          \t--gens <N>         Generations for Stage 1 & Stage 2 (default: 50)\n\
          \t--stage1-pop <N>   Override Stage 1 population size\n\
@@ -81,6 +93,9 @@ fn print_usage() {
          \t--fuzzy-prior      Warm-start ~18% of Gen 0 with ANFIS fuzzy rule prior + variants\n\
          \t--tight-hairpins   Append 4 close-range hairpin tracks (16 total) to training set\n\
          \t--blind-lap1       Hide cp2 (theta_next = 0) on Lap 1 (Wood-Silver 1v1 training only)\n\
+         \t--dynamic-tracks   Use CRN dynamic track mini-batches rotated every --rotate-every gens\n\
+         \t--rotate-every <N> CRN track rotation period in generations (default: 5)\n\
+         \t--hof              Enable sliding-window Hall-of-Fame opponents in Stage 2\n\
          \t--eta-start <F>    Initial polynomial mutation eta for annealing (default: 10.0)\n\
          \t--eta-end <F>      Final polynomial mutation eta for annealing (default: 100.0)\n\
          \t--stagnation <N>   Generations before in-place stagnation recovery (0=off, default: 25)\n\
@@ -147,6 +162,17 @@ where
                 opts.help = true;
                 return Ok(opts);
             }
+            "--optimizer" => {
+                let raw = iter
+                    .next()
+                    .ok_or_else(|| "missing value for --optimizer".to_string())?;
+                opts.optimizer = match raw.as_str() {
+                    "ga" => OptimizerKind::Ga,
+                    "cmaes" => OptimizerKind::CmaEs,
+                    other => return Err(format!("invalid --optimizer '{other}' (expected ga|cmaes)")),
+                };
+            }
+            "--max-evals" => opts.max_evals = Some(parse_usize_arg("--max-evals", iter.next())?),
             "--pop" => opts.pop = parse_usize_arg("--pop", iter.next())?,
             "--gens" => opts.gens = parse_usize_arg("--gens", iter.next())?,
             "--stage1-pop" => opts.stage1_pop = Some(parse_usize_arg("--stage1-pop", iter.next())?),
@@ -186,6 +212,13 @@ where
             "--blind-lap1" => {
                 opts.blind_lap1 = true;
             }
+            "--dynamic-tracks" => {
+                opts.dynamic_tracks = true;
+            }
+            "--rotate-every" => opts.rotate_every = parse_usize_arg("--rotate-every", iter.next())?,
+            "--hof" => {
+                opts.hof = true;
+            }
             "--eta-start" => opts.eta_start = parse_f64_arg("--eta-start", iter.next())?,
             "--eta-end" => opts.eta_end = parse_f64_arg("--eta-end", iter.next())?,
             "--stagnation" => opts.stagnation = parse_usize_arg("--stagnation", iter.next())?,
@@ -218,6 +251,12 @@ where
     }
     if opts.max_turns == 0 {
         return Err("--max-turns must be at least 1".to_string());
+    }
+    if opts.rotate_every == 0 {
+        return Err("--rotate-every must be at least 1".to_string());
+    }
+    if opts.max_evals == Some(0) {
+        return Err("--max-evals must be at least 1".to_string());
     }
     Ok(opts)
 }
@@ -274,6 +313,8 @@ fn run_cli() -> Result<(), String> {
         eta_end: opts.eta_end,
     };
     let config = TrainingConfig {
+        optimizer: opts.optimizer,
+        max_evaluations: opts.max_evals,
         stage1_ga: GaConfig {
             population_size: s1_pop,
             generations: s1_gens,
@@ -300,8 +341,12 @@ fn run_cli() -> Result<(), String> {
         seeds: opts.seeds,
         models,
         fuzzy_prior: opts.fuzzy_prior,
+        dynamic_tracks: opts.dynamic_tracks,
+        crn_rotate_every: opts.rotate_every,
+        hof: opts.hof,
         resume_anfis,
         resume_mlp,
+        ..TrainingConfig::default()
     };
 
     let all_tracks = if opts.tight_hairpins {
@@ -313,7 +358,8 @@ fn run_cli() -> Result<(), String> {
     let tracks = &all_tracks[..track_count];
 
     println!(
-        "Running equal-budget GA training: tracks={}, seeds={:?}, s1=({}x{}), s2=({}x{}), hairpins={}, blind_lap1={}, prior={}, eta=({}->{}), stag={}, out={}",
+        "Running equal-budget {:?} training: tracks={}, seeds={:?}, s1=({}x{}), s2=({}x{}), hairpins={}, blind_lap1={}, dyn={}, rot={}, hof={}, prior={}, eta=({}->{}), stag={}, out={}",
+        config.optimizer,
         tracks.len(),
         config.seeds,
         s1_pop,
@@ -322,6 +368,9 @@ fn run_cli() -> Result<(), String> {
         s2_gens,
         opts.tight_hairpins,
         opts.blind_lap1,
+        opts.dynamic_tracks,
+        opts.rotate_every,
+        opts.hof,
         opts.fuzzy_prior,
         opts.eta_start,
         opts.eta_end,

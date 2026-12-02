@@ -227,6 +227,15 @@ pub struct GenerationStats {
     pub evaluations: usize,
 }
 
+/// Snapshot passed to per-generation landscape hooks (CRN rotation / Hall-of-Fame updates).
+#[derive(Debug, Clone, Copy)]
+pub struct StepContext<'a> {
+    pub generation: usize,
+    pub evaluations: usize,
+    pub best_genes: &'a [f64],
+    pub best_fitness: f64,
+}
+
 /// Final result returned by [`GaEngine::run`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct GaResult {
@@ -283,6 +292,26 @@ impl GaEngine {
         repair: &R,
         mut on_generation: P,
     ) -> GaResult {
+        self.run_with_schedule(gene_len, seed_chromosomes, evaluator, repair, |_, stats, total| {
+            on_generation(stats, total);
+            false
+        })
+    }
+
+    /// Runs GA with a per-generation hook returning `true` if the evaluator landscape changed
+    /// (e.g., CRN track batch rotation or Hall-of-Fame opponent update), triggering mandatory
+    /// re-evaluation of the current population (elites) and `best_so_far`.
+    pub fn run_with_schedule<E: Evaluator, R: GeneRepair, F>(
+        &self,
+        gene_len: usize,
+        seed_chromosomes: &[Vec<f64>],
+        evaluator: &E,
+        repair: &R,
+        mut on_step: F,
+    ) -> GaResult
+    where
+        F: FnMut(&StepContext<'_>, &GenerationStats, usize) -> bool,
+    {
         assert!(gene_len > 0, "gene_len must be > 0");
         let pop_size = self.config.population_size;
         let mut rng = StdRng::seed_from_u64(self.config.seed);
@@ -304,7 +333,6 @@ impl GaEngine {
         let mut total_evaluations = population.len();
         let mut history = Vec::with_capacity(self.config.generations + 1);
         let gen0_stats = compute_stats(0, &fitnesses, total_evaluations);
-        on_generation(&gen0_stats, self.config.generations);
         history.push(gen0_stats);
 
         let mut best_idx = best_index(&fitnesses);
@@ -312,6 +340,31 @@ impl GaEngine {
         let mut best_fitness = fitnesses[best_idx];
         let mut gens_since_improvement = 0usize;
         let mut stagnation_anchor = best_fitness;
+
+        let step0 = StepContext {
+            generation: 0,
+            evaluations: total_evaluations,
+            best_genes: &best_genes,
+            best_fitness,
+        };
+        if self.config.generations > 0 && on_step(&step0, &gen0_stats, self.config.generations) {
+            fitnesses = evaluate_parallel(&population, evaluator);
+            let refreshed_best = evaluator.evaluate(&best_genes);
+            best_fitness = if refreshed_best.is_finite() {
+                refreshed_best
+            } else {
+                f64::MAX
+            };
+            best_idx = best_index(&fitnesses);
+            if fitnesses[best_idx] < best_fitness {
+                best_fitness = fitnesses[best_idx];
+                best_genes = population[best_idx].clone();
+            }
+            stagnation_anchor = best_fitness;
+            gens_since_improvement = 0;
+        } else if self.config.generations == 0 {
+            let _ = on_step(&step0, &gen0_stats, 0);
+        }
 
         let elite_count = if self.config.elitism_fraction > 0.0 {
             ((pop_size as f64 * self.config.elitism_fraction).ceil() as usize)
@@ -377,7 +430,6 @@ impl GaEngine {
             fitnesses = evaluate_parallel(&population, evaluator);
             total_evaluations += population.len();
             let gen_stats = compute_stats(generation, &fitnesses, total_evaluations);
-            on_generation(&gen_stats, self.config.generations);
             history.push(gen_stats);
 
             best_idx = best_index(&fitnesses);
@@ -393,6 +445,30 @@ impl GaEngine {
                 gens_since_improvement = 0;
             } else {
                 gens_since_improvement += 1;
+            }
+
+            let step_ctx = StepContext {
+                generation,
+                evaluations: total_evaluations,
+                best_genes: &best_genes,
+                best_fitness,
+            };
+            let rotated = on_step(&step_ctx, &gen_stats, self.config.generations);
+            if rotated && generation < self.config.generations {
+                fitnesses = evaluate_parallel(&population, evaluator);
+                let refreshed_best = evaluator.evaluate(&best_genes);
+                best_fitness = if refreshed_best.is_finite() {
+                    refreshed_best
+                } else {
+                    f64::MAX
+                };
+                best_idx = best_index(&fitnesses);
+                if fitnesses[best_idx] < best_fitness {
+                    best_fitness = fitnesses[best_idx];
+                    best_genes = population[best_idx].clone();
+                }
+                stagnation_anchor = best_fitness;
+                gens_since_improvement = 0;
             }
         }
 

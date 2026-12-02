@@ -11,7 +11,8 @@ pub use physics::{
     POD_RADIUS, SHIELD_LOCKOUT_TURNS, SHIELD_MASS, TIMEOUT_TURNS,
 };
 pub use track::{
-    generate_augmented_training_tracks, generate_tight_hairpin_tracks, generate_track,
-    generate_training_tracks, generate_unseen_tracks, Track, Xorshift64,
+    generate_augmented_training_tracks, generate_dynamic_training_tracks,
+    generate_tight_hairpin_tracks, generate_track, generate_training_tracks,
+    generate_unseen_tracks, Track, Xorshift64,
 };
 pub use vec2::{wrap_deg_360, wrap_deg_signed, Vec2};

@@ -1,7 +1,8 @@
 use sim::{
-    generate_augmented_training_tracks, generate_tight_hairpin_tracks, generate_track,
-    generate_training_tracks, generate_unseen_tracks, ARENA_HEIGHT, ARENA_WIDTH,
-    CHECKPOINT_RADIUS, DEFAULT_LAPS, MatchConfig, SimState, Xorshift64,
+    generate_augmented_training_tracks, generate_dynamic_training_tracks,
+    generate_tight_hairpin_tracks, generate_track, generate_training_tracks,
+    generate_unseen_tracks, ARENA_HEIGHT, ARENA_WIDTH, CHECKPOINT_RADIUS, DEFAULT_LAPS,
+    MatchConfig, SimState, Xorshift64,
 };
 
 #[test]
@@ -136,5 +137,45 @@ fn tight_hairpin_and_augmented_tracks_preserve_baseline_12_and_add_close_reversa
     assert!(
         min_pair_dist < 2000.0,
         "tight hairpin tracks must include close-range < 2000 spacing, min={min_pair_dist}"
+    );
+}
+
+#[test]
+fn dynamic_crn_batches_are_deterministic_disjoint_from_unseen_and_include_compact_triangles() {
+    let batch0_a = generate_dynamic_training_tracks(1, 0, 16);
+    let batch0_b = generate_dynamic_training_tracks(1, 0, 16);
+    let batch1 = generate_dynamic_training_tracks(1, 1, 16);
+    let unseen = generate_unseen_tracks(24);
+    let base = generate_training_tracks();
+
+    assert_eq!(batch0_a.len(), 16);
+    assert_eq!(batch0_a, batch0_b);
+    assert_ne!(batch0_a, batch1);
+
+    let mut has_compact_triangle = false;
+    for track in batch0_a.iter().chain(batch1.iter()) {
+        assert_eq!(track.laps, DEFAULT_LAPS);
+        assert!((3..=6).contains(&track.checkpoints.len()));
+        assert!(!unseen.contains(track), "dynamic track collided with unseen set");
+        assert!(!base.contains(track), "dynamic track collided with frozen baseline");
+        let mut min_d = f64::INFINITY;
+        for (i, cp) in track.checkpoints.iter().enumerate() {
+            assert!(cp.x >= 1500.0 && cp.x <= ARENA_WIDTH - 1500.0);
+            assert!(cp.y >= 1500.0 && cp.y <= ARENA_HEIGHT - 1500.0);
+            for (j, other) in track.checkpoints.iter().enumerate() {
+                if i != j {
+                    let d = cp.dist(*other);
+                    assert!(d >= 1400.0, "dynamic checkpoints too close: {d}");
+                    min_d = min_d.min(d);
+                }
+            }
+        }
+        if track.checkpoints.len() == 3 && min_d < 2400.0 {
+            has_compact_triangle = true;
+        }
+    }
+    assert!(
+        has_compact_triangle,
+        "dynamic CRN batches must include compact 3-CP tight-turn triangles"
     );
 }

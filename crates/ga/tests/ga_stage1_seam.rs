@@ -485,3 +485,145 @@ fn geometric_annealing_and_in_place_stagnation_recovery_preserve_budget_and_inva
     )
     .unwrap();
 }
+
+#[test]
+fn cmaes_enforces_exact_budget_ruspini_repair_directional_penalty_and_stability() {
+    use ga::{CmaEsConfig, CmaEsEngine};
+
+    // 1. Correlated elliptical minimization on 12 dimensions with boundary optimum + Ruspini repair
+    //    stays finite, stable over >= 150 generations, and respects exact max_evaluations.
+    struct Ellipsoid {
+        target: Vec<f64>,
+    }
+    impl Evaluator for Ellipsoid {
+        fn evaluate(&self, genes: &[f64]) -> f64 {
+            genes
+                .iter()
+                .zip(&self.target)
+                .enumerate()
+                .map(|(i, (g, t))| {
+                    let scale = 1.0 + (i as f64) * 10.0;
+                    let d = g - t;
+                    scale * d * d
+                })
+                .sum()
+        }
+    }
+    let target: Vec<f64> = (0..12)
+        .map(|i| if i % 4 == 0 { 0.0 } else if i % 4 == 3 { 1.0 } else { (i as f64) / 11.0 })
+        .collect();
+    let interior_target: Vec<f64> = (0..12).map(|i| 0.2 + 0.6 * (i as f64) / 11.0).collect();
+    let interior_res = CmaEsEngine::new(CmaEsConfig {
+        max_evaluations: 3000,
+        lambda: Some(12),
+        sigma0: 0.25,
+        seed: 17,
+        penalty_weight: 1e4,
+        minimize: true,
+    })
+    .run(12, &Ellipsoid { target: interior_target }, &NoopRepair);
+    assert!(
+        interior_res.best_fitness < 1e-6,
+        "interior_best={}",
+        interior_res.best_fitness
+    );
+
+    let cfg = CmaEsConfig {
+        max_evaluations: 3000,
+        lambda: Some(12),
+        sigma0: 0.25,
+        seed: 17,
+        penalty_weight: 1e4,
+        minimize: true,
+    };
+    let res = CmaEsEngine::new(cfg).run(12, &Ellipsoid { target }, &NoopRepair);
+    assert_eq!(res.total_evaluations, 3000);
+    assert!(res.history.len() >= 150);
+    assert!(
+        res.best_fitness.is_finite() && res.best_fitness < 1e-1,
+        "best_fitness={}, best_genes={:?}",
+        res.best_fitness,
+        res.best_genes
+    );
+    assert!(res.best_genes.iter().all(|g| g.is_finite() && (0.0..=1.0).contains(g)));
+
+    // 2. Maximization mode (minimize = false) subtracts repair penalty instead of adding it,
+    //    never preferring infeasible values and converging smoothly toward [1, 1, ..., 1].
+    struct MaxSum;
+    impl Evaluator for MaxSum {
+        fn evaluate(&self, genes: &[f64]) -> f64 {
+            genes.iter().sum()
+        }
+    }
+    let max_res = CmaEsEngine::new(CmaEsConfig {
+        max_evaluations: 400,
+        lambda: Some(10),
+        sigma0: 0.25,
+        seed: 5,
+        penalty_weight: 1e4,
+        minimize: false,
+    })
+    .run(6, &MaxSum, &NoopRepair);
+    assert_eq!(max_res.total_evaluations, 400);
+    assert!(max_res.best_fitness > 5.0 && max_res.best_fitness <= 6.0);
+
+    // 3. ANFIS 110-gene repair compatibility with CMA-ES.
+    let anfis_res = CmaEsEngine::new(CmaEsConfig {
+        max_evaluations: 120,
+        lambda: Some(16),
+        sigma0: 0.20,
+        seed: 3,
+        penalty_weight: 1e4,
+        minimize: true,
+    })
+    .run(110, &SphereEvaluator { target: vec![0.5; 110] }, &AnfisRepair::racer());
+    assert_eq!(anfis_res.total_evaluations, 120);
+    let s_len = AnfisSpec::racer_steering().gene_count();
+    let _ = SugenoAnfis::from_genes(AnfisSpec::racer_steering(), &anfis_res.best_genes[..s_len])
+        .expect("CMA-ES repaired steering genes must decode cleanly");
+    let _ = SugenoAnfis::from_genes(AnfisSpec::racer_thrust(), &anfis_res.best_genes[s_len..])
+        .expect("CMA-ES repaired thrust genes must decode cleanly");
+}
+
+#[test]
+fn ga_schedule_refreshes_stale_elite_and_best_so_far_on_crn_batch_rotation() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct ShiftingDifficulty {
+        phase: AtomicUsize,
+    }
+    impl Evaluator for ShiftingDifficulty {
+        fn evaluate(&self, genes: &[f64]) -> f64 {
+            // Phase 0 is artificially easy (offset 1.0), Phase 1 is much harder (offset 50.0).
+            let base = if self.phase.load(Ordering::Relaxed) == 0 {
+                1.0
+            } else {
+                50.0
+            };
+            base + genes.iter().map(|g| (g - 0.5) * (g - 0.5)).sum::<f64>()
+        }
+    }
+
+    let eval = ShiftingDifficulty {
+        phase: AtomicUsize::new(0),
+    };
+    let cfg = GaConfig {
+        population_size: 10,
+        generations: 4,
+        seed: 9,
+        ..GaConfig::default()
+    };
+    let res = GaEngine::new(cfg).run_with_schedule(4, &[], &eval, &NoopRepair, |ctx, _, _| {
+        if ctx.generation == 2 {
+            eval.phase.store(1, Ordering::Relaxed);
+            true
+        } else {
+            false
+        }
+    });
+    assert!(
+        res.best_fitness >= 50.0,
+        "stale easy-batch fitness must not persist after CRN rotation, got {}",
+        res.best_fitness
+    );
+}

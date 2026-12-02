@@ -1,17 +1,21 @@
 //! Multi-core parallel real-coded GA trainer for Stage 1 Racer and Stage 2 Blocker evolution.
 
 pub mod checkpoint;
+pub mod cmaes;
 pub mod engine;
+pub mod hof;
 pub mod prior;
 pub mod stage1;
 pub mod stage2;
 pub mod training;
 
 pub use checkpoint::{CheckpointError, WeightCheckpoint};
+pub use cmaes::{CmaEsConfig, CmaEsEngine, OptimizerKind};
 pub use engine::{
     compute_stagnation_slots, effective_mutation, AnfisRepair, Evaluator, GaConfig, GaEngine,
-    GaResult, GeneRepair, GenerationStats, MutationKind, NoopRepair, StagnationSlots,
+    GaResult, GeneRepair, GenerationStats, MutationKind, NoopRepair, StagnationSlots, StepContext,
 };
+pub use hof::{AdaptiveStage2Evaluator, DynamicStage1Evaluator, HallOfFame};
 pub use prior::{
     blocker_fuzzy_prior_genes, blocker_fuzzy_prior_population, racer_fuzzy_prior_genes,
     racer_fuzzy_prior_population,

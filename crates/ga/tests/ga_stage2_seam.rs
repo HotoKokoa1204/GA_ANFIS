@@ -713,3 +713,68 @@ fn cli_supports_tight_hairpins_and_blind_lap1_flags() {
 
     let _ = std::fs::remove_dir_all(&out_dir);
 }
+
+#[test]
+fn hall_of_fame_preserves_early_milestone_and_slides_recent_window() {
+    let params = baselines::VectorHeuristicParams::default();
+    let mut hof = ga::HallOfFame::new(3);
+    for i in 1..=5 {
+        let ctrl = baselines::VectorHeuristicController::new(params);
+        hof.push(ga::OpponentEntry::new(
+            OpponentKind::TunedVectorBaseline,
+            format!("champ_{i}"),
+            ctrl,
+            ctrl,
+        ));
+    }
+    let entries = hof.entries();
+    let labels: Vec<&str> = entries.iter().map(|e| e.label.as_str()).collect();
+    assert_eq!(labels, vec!["champ_1", "champ_4", "champ_5"]);
+}
+
+#[test]
+fn cli_supports_cmaes_dynamic_tracks_and_hof_flags() {
+    let mut out_dir = std::env::temp_dir();
+    out_dir.push(format!("ga_anfis_cmaes_hof_cli_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&out_dir);
+
+    let bin = env!("CARGO_BIN_EXE_ga");
+    let output = std::process::Command::new(bin)
+        .args([
+            "--optimizer",
+            "cmaes",
+            "--max-evals",
+            "8",
+            "--model",
+            "anfis",
+            "--fuzzy-prior",
+            "--dynamic-tracks",
+            "--rotate-every",
+            "1",
+            "--hof",
+            "--tracks",
+            "2",
+            "--seeds",
+            "1",
+            "--max-turns",
+            "30",
+            "--out-dir",
+        ])
+        .arg(&out_dir)
+        .output()
+        .expect("run ga with --optimizer cmaes --dynamic-tracks --hof");
+    assert!(
+        output.status.success(),
+        "cli failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("CmaEs"));
+    assert!(stdout.contains("dyn=true"));
+    assert!(stdout.contains("hof=true"));
+    assert!(stdout.contains("8 evals"));
+    let ckpt = WeightCheckpoint::load_from_path(out_dir.join("ga-anfis/best.json")).unwrap();
+    assert!(ckpt.fitness.is_finite());
+
+    let _ = std::fs::remove_dir_all(&out_dir);
+}

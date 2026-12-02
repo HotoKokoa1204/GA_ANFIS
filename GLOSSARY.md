@@ -35,3 +35,23 @@ _Avoid_: Nitro, turbo
 **Shield**:
 A defensive **Pod** action that raises effective collision mass tenfold for one **Turn** at the cost of zero thrust for that **Turn** and the next three **Turns**.
 _Avoid_: Guard, armor
+
+**Horizon**:
+The fixed number of future **Turns** simulated ahead during a lookahead search before evaluating the resulting state.
+_Avoid_: Depth, lookahead window, future steps
+
+**Rolling Horizon Search**:
+Online trajectory planning that optimizes a finite-horizon action sequence each **Turn**, executes only the first action, and warm-starts the next **Turn** from the shifted remainder.
+_Avoid_: Tree search, MPC planner, rollout loop
+
+**Terminal Value**:
+The scalar heuristic evaluation of a simulated **Horizon**-end state combining monotonic **Race Progress** lead with tactical positioning and resource state.
+_Avoid_: Reward, utility, Q-value
+
+**Hall of Fame**:
+A curated archive of strong historical opponent controllers retained across evolutionary generations to prevent cyclic tactical forgetting.
+_Avoid_: Replay buffer, opponent cache, archive pool
+
+**Common Random Numbers**:
+Evaluating all candidate controllers of a generation on the identical deterministic set of tracks and start conditions to eliminate sampling variance within that generation.
+_Avoid_: Shared seeds, batch sync, fixed noise

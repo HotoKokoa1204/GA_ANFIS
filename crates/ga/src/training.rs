@@ -3,18 +3,22 @@ use std::fs;
 use std::path::Path;
 
 use baselines::{
-    tune_vector_heuristic_on_tracks, MlpController, MlpSpec, VectorHeuristicParams,
+    tune_vector_heuristic_on_tracks, MlpController, MlpSpec, RuleBlockerController,
+    VectorHeuristicController, VectorHeuristicParams,
 };
-use controller::{AnfisController, RoleAnfis};
-use sim::{generate_training_tracks, Track};
+use controller::{AnfisController, Controller, RoleAnfis};
+use sim::{generate_dynamic_training_tracks, generate_training_tracks, Track};
 
 use crate::checkpoint::{CheckpointError, WeightCheckpoint};
-use crate::engine::{AnfisRepair, GaConfig, GenerationStats, NoopRepair};
-use crate::prior::{blocker_fuzzy_prior_population, racer_fuzzy_prior_population};
-use crate::stage1::{evolve_stage1_racer_on_tracks_seeded, Stage1Config};
-use crate::stage2::{
-    evolve_stage2_anfis_blocker_seeded, evolve_stage2_mlp_blocker_seeded, Stage2Config,
+use crate::cmaes::{CmaEsConfig, CmaEsEngine, OptimizerKind};
+use crate::engine::{
+    AnfisRepair, Evaluator, GaConfig, GaEngine, GaResult, GeneRepair, GenerationStats, NoopRepair,
+    StepContext,
 };
+use crate::hof::{AdaptiveStage2Evaluator, DynamicStage1Evaluator, HallOfFame};
+use crate::prior::{blocker_fuzzy_prior_population, racer_fuzzy_prior_population};
+use crate::stage1::{Stage1Config, Stage1Evaluator};
+use crate::stage2::{build_mixed_opponent_pool, OpponentEntry, OpponentKind, Stage2Config, Stage2Evaluator};
 
 /// Per-generation progress snapshot emitted during Stage 1 and Stage 2 training.
 #[derive(Debug, Clone, Copy)]
@@ -40,6 +44,9 @@ pub enum ModelSelection {
 /// Full Stage 1 + Stage 2 multi-seed training configuration shared identically across GA-ANFIS and GA-MLP.
 #[derive(Debug, Clone, PartialEq)]
 pub struct TrainingConfig {
+    pub optimizer: OptimizerKind,
+    /// Optional explicit evaluation budget per stage (`None` uses `pop * (gens + 1)`).
+    pub max_evaluations: Option<usize>,
     pub stage1_ga: GaConfig,
     pub stage2_ga: GaConfig,
     pub stage1: Stage1Config,
@@ -47,6 +54,13 @@ pub struct TrainingConfig {
     pub seeds: Vec<u64>,
     pub models: ModelSelection,
     pub fuzzy_prior: bool,
+    /// Enables CRN dynamic track mini-batches rotated every `crn_rotate_every` generations.
+    pub dynamic_tracks: bool,
+    pub crn_rotate_every: usize,
+    /// Enables sliding-window Hall-of-Fame opponent pool in Stage 2.
+    pub hof: bool,
+    pub hof_interval: usize,
+    pub hof_capacity: usize,
     pub resume_anfis: Option<WeightCheckpoint>,
     pub resume_mlp: Option<WeightCheckpoint>,
 }
@@ -54,6 +68,8 @@ pub struct TrainingConfig {
 impl Default for TrainingConfig {
     fn default() -> Self {
         Self {
+            optimizer: OptimizerKind::Ga,
+            max_evaluations: None,
             stage1_ga: GaConfig::default(),
             stage2_ga: GaConfig::default(),
             stage1: Stage1Config::default(),
@@ -61,6 +77,11 @@ impl Default for TrainingConfig {
             seeds: DEFAULT_SEEDS.to_vec(),
             models: ModelSelection::Both,
             fuzzy_prior: false,
+            dynamic_tracks: false,
+            crn_rotate_every: 5,
+            hof: false,
+            hof_interval: 10,
+            hof_capacity: 3,
             resume_anfis: None,
             resume_mlp: None,
         }
@@ -231,6 +252,317 @@ fn resume_seeds(ckpt: Option<&WeightCheckpoint>) -> (Vec<Vec<f64>>, Vec<Vec<f64>
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn run_optimizer_with_schedule<E: Evaluator, R: GeneRepair, F>(
+    optimizer: OptimizerKind,
+    max_evaluations: Option<usize>,
+    ga_cfg: GaConfig,
+    gene_len: usize,
+    seeds: &[Vec<f64>],
+    evaluator: &E,
+    repair: &R,
+    on_step: F,
+) -> GaResult
+where
+    F: FnMut(&StepContext<'_>, &GenerationStats, usize) -> bool,
+{
+    match optimizer {
+        OptimizerKind::Ga => {
+            GaEngine::new(ga_cfg).run_with_schedule(gene_len, seeds, evaluator, repair, on_step)
+        }
+        OptimizerKind::CmaEs => {
+            let max_evals = max_evaluations
+                .unwrap_or_else(|| ga_cfg.population_size * (ga_cfg.generations + 1))
+                .max(1);
+            let cma_cfg = CmaEsConfig {
+                max_evaluations: max_evals,
+                seed: ga_cfg.seed,
+                minimize: true,
+                ..CmaEsConfig::default()
+            };
+            CmaEsEngine::new(cma_cfg).run_with_schedule(gene_len, seeds, evaluator, repair, on_step)
+        }
+    }
+}
+
+fn push_unique_candidate(candidates: &mut Vec<Vec<f64>>, candidate: &[f64]) {
+    if !candidates.iter().any(|c| c == candidate) {
+        candidates.push(candidate.to_vec());
+    }
+}
+
+fn select_best_on_validation<E: Evaluator>(
+    evaluator: &E,
+    candidates: &[Vec<f64>],
+    fallback_genes: Vec<f64>,
+    fallback_fitness: f64,
+) -> (Vec<f64>, f64) {
+    let mut best_genes = fallback_genes;
+    let mut best_fit = f64::INFINITY;
+    for cand in candidates {
+        let fit = evaluator.evaluate(cand);
+        if fit.is_finite() && fit < best_fit {
+            best_fit = fit;
+            best_genes = cand.clone();
+        }
+    }
+    if best_fit.is_finite() {
+        (best_genes, best_fit)
+    } else {
+        (best_genes, fallback_fitness)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_stage1_generic<F, C, Err, R, P>(
+    tracks: &[Track],
+    ga_cfg: GaConfig,
+    stage1_cfg: &Stage1Config,
+    config: &TrainingConfig,
+    seed: u64,
+    model_label: &'static str,
+    gene_len: usize,
+    seeds: &[Vec<f64>],
+    repair: &R,
+    build_controller: F,
+    on_progress: &mut P,
+) -> GaResult
+where
+    F: Fn(&[f64]) -> Result<C, Err> + Sync + Copy,
+    C: Controller,
+    R: GeneRepair,
+    P: FnMut(StageProgress<'_>),
+{
+    let val_eval = Stage1Evaluator::new(tracks.to_vec(), stage1_cfg.clone(), build_controller);
+    if !config.dynamic_tracks {
+        return run_optimizer_with_schedule(
+            config.optimizer,
+            config.max_evaluations,
+            ga_cfg,
+            gene_len,
+            seeds,
+            &val_eval,
+            repair,
+            |_, stats, total_generations| {
+                on_progress(StageProgress {
+                    model: model_label,
+                    seed,
+                    stage: "stage1",
+                    stats,
+                    total_generations,
+                });
+                false
+            },
+        );
+    }
+
+    let batch_size = tracks.len().max(12);
+    let rotate_every = config.crn_rotate_every.max(1);
+    let dyn_eval = DynamicStage1Evaluator::new(
+        generate_dynamic_training_tracks(seed, 0, batch_size),
+        stage1_cfg.clone(),
+        build_controller,
+    );
+    let mut batch_idx = 0usize;
+    let mut epoch_candidates: Vec<Vec<f64>> = Vec::new();
+    let mut res = run_optimizer_with_schedule(
+        config.optimizer,
+        config.max_evaluations,
+        ga_cfg,
+        gene_len,
+        seeds,
+        &dyn_eval,
+        repair,
+        |ctx, stats, total_generations| {
+            on_progress(StageProgress {
+                model: model_label,
+                seed,
+                stage: "stage1",
+                stats,
+                total_generations,
+            });
+            if ctx.generation > 0 && ctx.generation.is_multiple_of(rotate_every) {
+                push_unique_candidate(&mut epoch_candidates, ctx.best_genes);
+                batch_idx += 1;
+                dyn_eval.set_tracks(generate_dynamic_training_tracks(seed, batch_idx, batch_size));
+                true
+            } else {
+                false
+            }
+        },
+    );
+    push_unique_candidate(&mut epoch_candidates, &res.best_genes);
+    let (best_genes, best_fitness) =
+        select_best_on_validation(&val_eval, &epoch_candidates, res.best_genes, res.best_fitness);
+    res.best_genes = best_genes;
+    res.best_fitness = best_fitness;
+    res
+}
+
+fn build_hof_anchors<Rc>(
+    frozen_racer: Rc,
+    tuned_vector_params: VectorHeuristicParams,
+) -> Vec<OpponentEntry>
+where
+    Rc: Controller + Send + Sync + 'static,
+{
+    let rule_blocker = RuleBlockerController::new(tuned_vector_params);
+    let vector_ctrl = VectorHeuristicController::new(tuned_vector_params);
+    vec![
+        OpponentEntry::new(
+            OpponentKind::TunedVectorBaseline,
+            "tuned_vector_baseline",
+            vector_ctrl,
+            vector_ctrl,
+        ),
+        OpponentEntry::new(
+            OpponentKind::RacerWithRuleBlocker,
+            "frozen_racer+rule_blocker",
+            frozen_racer,
+            rule_blocker,
+        ),
+    ]
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_stage2_generic<Rc, F, B, Err, R, P>(
+    tracks: &[Track],
+    frozen_racer: Rc,
+    tuned_vector_params: VectorHeuristicParams,
+    ga_cfg: GaConfig,
+    stage2_cfg: &Stage2Config,
+    config: &TrainingConfig,
+    seed: u64,
+    s2_seed: u64,
+    model_label: &'static str,
+    gene_len: usize,
+    seeds: &[Vec<f64>],
+    repair: &R,
+    build_blocker: F,
+    on_progress: &mut P,
+) -> GaResult
+where
+    Rc: Controller + Send + Sync + Clone + 'static,
+    F: Fn(&[f64]) -> Result<B, Err> + Sync + Copy,
+    B: Controller + Send + Sync + 'static,
+    R: GeneRepair,
+    P: FnMut(StageProgress<'_>),
+{
+    let val_opponents = build_mixed_opponent_pool(frozen_racer.clone(), tuned_vector_params);
+    let val_eval = Stage2Evaluator::new(
+        tracks.to_vec(),
+        frozen_racer.clone(),
+        val_opponents.clone(),
+        stage2_cfg.clone(),
+        build_blocker,
+    );
+
+    if !config.dynamic_tracks && !config.hof {
+        return run_optimizer_with_schedule(
+            config.optimizer,
+            config.max_evaluations,
+            ga_cfg,
+            gene_len,
+            seeds,
+            &val_eval,
+            repair,
+            |_, stats, total_generations| {
+                on_progress(StageProgress {
+                    model: model_label,
+                    seed,
+                    stage: "stage2",
+                    stats,
+                    total_generations,
+                });
+                false
+            },
+        );
+    }
+
+    let batch_size = tracks.len().max(12);
+    let initial_tracks = if config.dynamic_tracks {
+        generate_dynamic_training_tracks(s2_seed, 0, batch_size)
+    } else {
+        tracks.to_vec()
+    };
+    let anchors = if config.hof {
+        build_hof_anchors(frozen_racer.clone(), tuned_vector_params)
+    } else {
+        val_opponents
+    };
+    let adaptive_eval = AdaptiveStage2Evaluator::new(
+        initial_tracks,
+        frozen_racer.clone(),
+        anchors.clone(),
+        stage2_cfg.clone(),
+        build_blocker,
+    );
+
+    let rotate_every = config.crn_rotate_every.max(1);
+    let hof_interval = config.hof_interval.max(1);
+    let mut hof = HallOfFame::new(config.hof_capacity.max(1));
+    let mut batch_idx = 0usize;
+    let mut epoch_candidates: Vec<Vec<f64>> = Vec::new();
+
+    let mut res = run_optimizer_with_schedule(
+        config.optimizer,
+        config.max_evaluations,
+        ga_cfg,
+        gene_len,
+        seeds,
+        &adaptive_eval,
+        repair,
+        |ctx, stats, total_generations| {
+            on_progress(StageProgress {
+                model: model_label,
+                seed,
+                stage: "stage2",
+                stats,
+                total_generations,
+            });
+            let mut changed = false;
+            if config.dynamic_tracks && ctx.generation > 0 && ctx.generation.is_multiple_of(rotate_every)
+            {
+                push_unique_candidate(&mut epoch_candidates, ctx.best_genes);
+                batch_idx += 1;
+                adaptive_eval.set_tracks(generate_dynamic_training_tracks(
+                    s2_seed, batch_idx, batch_size,
+                ));
+                changed = true;
+            }
+            if config.hof && ctx.generation > 0 && ctx.generation.is_multiple_of(hof_interval) {
+                if let Ok(champ_blocker) = build_blocker(ctx.best_genes) {
+                    let entry = OpponentEntry::new(
+                        OpponentKind::RacerWithRuleBlocker,
+                        format!("hof_gen_{}", ctx.generation),
+                        frozen_racer.clone(),
+                        champ_blocker,
+                    );
+                    hof.push(entry);
+                    let mut pool = anchors.clone();
+                    pool.extend(hof.entries());
+                    adaptive_eval.set_opponents(pool);
+                    changed = true;
+                }
+            }
+            changed
+        },
+    );
+
+    if config.dynamic_tracks || config.hof {
+        push_unique_candidate(&mut epoch_candidates, &res.best_genes);
+        let (best_genes, best_fitness) = select_best_on_validation(
+            &val_eval,
+            &epoch_candidates,
+            res.best_genes,
+            res.best_fitness,
+        );
+        res.best_genes = best_genes;
+        res.best_fitness = best_fitness;
+    }
+    res
+}
+
 /// Runs deterministic Stage 1 + Stage 2 GA-ANFIS evolution for a single `seed` while reporting
 /// per-generation progress.
 pub fn run_anfis_pipeline_with_progress<P>(
@@ -258,45 +590,39 @@ where
         s2_seeds.extend(blocker_fuzzy_prior_population(s2_ga.population_size, s2_seed));
     }
     let s1_gen = s1_ga.generations;
-    let s1_res = evolve_stage1_racer_on_tracks_seeded(
-        tracks.to_vec(),
+    let s1_res = run_stage1_generic(
+        tracks,
         s1_ga,
-        config.stage1.clone(),
+        &config.stage1,
+        config,
+        seed,
+        "ga-anfis",
         RoleAnfis::RACER_GENE_COUNT,
         &s1_seeds,
         &AnfisRepair::racer(),
         AnfisController::from_racer_genes,
-        |stats, total_generations| {
-            on_progress(StageProgress {
-                model: "ga-anfis",
-                seed,
-                stage: "stage1",
-                stats,
-                total_generations,
-            });
-        },
+        &mut on_progress,
     );
 
     let frozen_racer = AnfisController::from_racer_genes(&s1_res.best_genes)
         .expect("evolved Stage 1 ANFIS Racer genes must decode cleanly");
 
     let s2_gen = s2_ga.generations;
-    let s2_res = evolve_stage2_anfis_blocker_seeded(
-        tracks.to_vec(),
+    let s2_res = run_stage2_generic(
+        tracks,
         frozen_racer,
         tuned_vector_params,
         s2_ga,
-        config.stage2.clone(),
+        &config.stage2,
+        config,
+        seed,
+        s2_seed,
+        "ga-anfis",
+        RoleAnfis::BLOCKER_GENE_COUNT,
         &s2_seeds,
-        |stats, total_generations| {
-            on_progress(StageProgress {
-                model: "ga-anfis",
-                seed,
-                stage: "stage2",
-                stats,
-                total_generations,
-            });
-        },
+        &AnfisRepair::blocker(),
+        crate::stage2::AnfisBlockerAdapter::from_genes,
+        &mut on_progress,
     );
 
     build_seed_result(
@@ -344,49 +670,44 @@ where
         ..config.stage1_ga.clone()
     };
     let s1_gen = s1_ga.generations;
-    let s1_res = evolve_stage1_racer_on_tracks_seeded(
-        tracks.to_vec(),
+    let s1_res = run_stage1_generic(
+        tracks,
         s1_ga,
-        config.stage1.clone(),
+        &config.stage1,
+        config,
+        seed,
+        "ga-mlp",
         MlpSpec::racer().gene_count(),
         &s1_seeds,
         &NoopRepair,
         MlpController::from_racer_genes,
-        |stats, total_generations| {
-            on_progress(StageProgress {
-                model: "ga-mlp",
-                seed,
-                stage: "stage1",
-                stats,
-                total_generations,
-            });
-        },
+        &mut on_progress,
     );
 
     let frozen_racer = MlpController::from_racer_genes(&s1_res.best_genes)
         .expect("evolved Stage 1 MLP Racer genes must decode cleanly");
 
+    let s2_seed = derive_stage2_seed(seed);
     let s2_ga = GaConfig {
-        seed: derive_stage2_seed(seed),
+        seed: s2_seed,
         ..config.stage2_ga.clone()
     };
     let s2_gen = s2_ga.generations;
-    let s2_res = evolve_stage2_mlp_blocker_seeded(
-        tracks.to_vec(),
+    let s2_res = run_stage2_generic(
+        tracks,
         frozen_racer,
         tuned_vector_params,
         s2_ga,
-        config.stage2.clone(),
+        &config.stage2,
+        config,
+        seed,
+        s2_seed,
+        "ga-mlp",
+        MlpSpec::blocker().gene_count(),
         &s2_seeds,
-        |stats, total_generations| {
-            on_progress(StageProgress {
-                model: "ga-mlp",
-                seed,
-                stage: "stage2",
-                stats,
-                total_generations,
-            });
-        },
+        &NoopRepair,
+        crate::stage2::MlpBlockerAdapter::from_genes,
+        &mut on_progress,
     );
 
     build_seed_result(

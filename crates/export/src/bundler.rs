@@ -69,7 +69,7 @@ pub fn bundle_submission_with_options(
     out.push_str("\n}\n");
 
     write_baked_weights(&mut out, weights, options);
-    out.push_str(SUBMISSION_MAIN_RS);
+    out.push_str(&strip_comments_and_compact(SUBMISSION_MAIN_RS));
 
     let char_count = out.chars().count();
     if char_count >= MAX_CODINGAME_SOURCE_CHARS {
@@ -111,7 +111,7 @@ pub fn write_submission_with_options(
 }
 
 fn stitch_sim() -> Result<String, ExportError> {
-    let physics = inject_sim_set_turn(&rewrite_module(SIM_PHYSICS, "sim", false))?;
+    let physics = rewrite_module(&inject_sim_set_turn(SIM_PHYSICS)?, "sim", false);
     let track = rewrite_module(SIM_TRACK, "sim", false);
     let vec2 = rewrite_module(SIM_VEC2, "sim", false);
 
@@ -194,36 +194,90 @@ fn inline_mod(lib_src: &str, decl: &str, body: &str, is_pub: bool) -> Result<Str
     Ok(lib_src.replacen(decl, &replacement, 1))
 }
 
-/// Strips `//` line comments and `/* ... */` block comments outside string/char literals,
-/// trims leading indentation, and drops empty lines to comfortably fit under 100,000 chars.
+/// Strips comments and `#[cfg(test)]` items while preserving string, raw-string (`r#"..."#`),
+/// and char literals, then compacts whitespace safely so the bundled submission keeps wide
+/// headroom below 100,000 characters with zero semantic drift.
 fn strip_comments_and_compact(src: &str) -> String {
+    let no_comments = strip_comments_literal_safe(src);
+    let no_tests = strip_cfg_test_items(&no_comments);
+    compact_whitespace_literal_safe(&no_tests)
+}
+
+fn scan_raw_string_end(bytes: &[u8], start: usize) -> Option<usize> {
+    let n = bytes.len();
+    if start >= n || bytes[start] != b'r' {
+        return None;
+    }
+    if start > 0 {
+        let prev = bytes[start - 1];
+        let is_byte_prefix = prev == b'b'
+            && (start == 1 || !(bytes[start - 2].is_ascii_alphanumeric() || bytes[start - 2] == b'_'));
+        if !is_byte_prefix && (prev.is_ascii_alphanumeric() || prev == b'_') {
+            return None;
+        }
+    }
+    let mut j = start + 1;
+    let mut hashes = 0usize;
+    while j < n && bytes[j] == b'#' {
+        hashes += 1;
+        j += 1;
+    }
+    if j >= n || bytes[j] != b'"' {
+        return None;
+    }
+    j += 1;
+    while j < n {
+        if bytes[j] == b'"' {
+            let mut k = j + 1;
+            let mut matched = 0usize;
+            while k < n && matched < hashes && bytes[k] == b'#' {
+                matched += 1;
+                k += 1;
+            }
+            if matched == hashes {
+                return Some(k);
+            }
+        }
+        j += 1;
+    }
+    Some(n)
+}
+
+fn scan_normal_string_end(bytes: &[u8], quote_idx: usize) -> usize {
+    let n = bytes.len();
+    let mut i = quote_idx + 1;
+    while i < n {
+        if bytes[i] == b'\\' {
+            i = (i + 2).min(n);
+        } else if bytes[i] == b'"' {
+            return i + 1;
+        } else {
+            i += 1;
+        }
+    }
+    n
+}
+
+fn strip_comments_literal_safe(src: &str) -> String {
     let bytes = src.as_bytes();
     let n = bytes.len();
-    let mut no_comments = String::with_capacity(n);
+    let mut out = String::with_capacity(n);
     let mut i = 0usize;
 
     while i < n {
-        if bytes[i] == b'"' {
-            let start = i;
-            i += 1;
-            while i < n {
-                if bytes[i] == b'\\' {
-                    i += 2;
-                } else if bytes[i] == b'"' {
-                    i += 1;
-                    break;
-                } else {
-                    i += 1;
-                }
-            }
-            no_comments.push_str(&src[start..i]);
+        if let Some(end) = scan_raw_string_end(bytes, i) {
+            out.push_str(&src[i..end]);
+            i = end;
+        } else if bytes[i] == b'"' {
+            let end = scan_normal_string_end(bytes, i);
+            out.push_str(&src[i..end]);
+            i = end;
         } else if bytes[i] == b'\'' {
-            // Distinguish char literal ('x', '\n', '\'') from lifetime ('a, 'static).
             if let Some(end) = try_char_literal_end(bytes, i) {
-                no_comments.push_str(&src[i..end]);
+                out.push_str(&src[i..end]);
                 i = end;
             } else {
-                no_comments.push('\'');
+                out.push('\'');
                 i += 1;
             }
         } else if i + 1 < n && bytes[i] == b'/' && bytes[i + 1] == b'/' {
@@ -250,20 +304,172 @@ fn strip_comments_and_compact(src: &str) -> String {
             }
         } else {
             let ch = src[i..].chars().next().unwrap();
-            no_comments.push(ch);
+            out.push(ch);
             i += ch.len_utf8();
         }
     }
+    out
+}
 
-    let mut compact = String::with_capacity(no_comments.len());
-    for line in no_comments.lines() {
-        let trimmed = line.trim();
-        if !trimmed.is_empty() {
-            compact.push_str(trimmed);
-            compact.push('\n');
-        }
+fn match_cfg_test_attr(bytes: &[u8], start: usize) -> Option<usize> {
+    let n = bytes.len();
+    if start >= n || bytes[start] != b'#' {
+        return None;
     }
-    compact
+    let mut i = start + 1;
+    while i < n && bytes[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    if i >= n || bytes[i] != b'[' {
+        return None;
+    }
+    i += 1;
+    let skip_ws = |idx: &mut usize| {
+        while *idx < n && bytes[*idx].is_ascii_whitespace() {
+            *idx += 1;
+        }
+    };
+    skip_ws(&mut i);
+    if !bytes.get(i..i + 3).is_some_and(|s| s == b"cfg") {
+        return None;
+    }
+    i += 3;
+    skip_ws(&mut i);
+    if bytes.get(i) != Some(&b'(') {
+        return None;
+    }
+    i += 1;
+    skip_ws(&mut i);
+    if !bytes.get(i..i + 4).is_some_and(|s| s == b"test") {
+        return None;
+    }
+    i += 4;
+    skip_ws(&mut i);
+    if bytes.get(i) != Some(&b')') {
+        return None;
+    }
+    i += 1;
+    skip_ws(&mut i);
+    if bytes.get(i) != Some(&b']') {
+        return None;
+    }
+    Some(i + 1)
+}
+
+fn skip_literal_at(bytes: &[u8], i: usize) -> Option<usize> {
+    if let Some(end) = scan_raw_string_end(bytes, i) {
+        Some(end)
+    } else if bytes[i] == b'"' {
+        Some(scan_normal_string_end(bytes, i))
+    } else if bytes[i] == b'\'' {
+        try_char_literal_end(bytes, i)
+    } else {
+        None
+    }
+}
+
+fn strip_cfg_test_items(src: &str) -> String {
+    let bytes = src.as_bytes();
+    let n = bytes.len();
+    let mut out = String::with_capacity(n);
+    let mut i = 0usize;
+
+    while i < n {
+        if let Some(end) = skip_literal_at(bytes, i) {
+            out.push_str(&src[i..end]);
+            i = end;
+            continue;
+        }
+        if let Some(after_attr) = match_cfg_test_attr(bytes, i) {
+            let mut j = after_attr;
+            let mut depth = 0usize;
+            let mut in_attr = false;
+            while j < n {
+                if let Some(end) = skip_literal_at(bytes, j) {
+                    j = end;
+                    continue;
+                }
+                if depth == 0 && !in_attr && bytes[j] == b'#' {
+                    in_attr = true;
+                    j += 1;
+                    continue;
+                }
+                if in_attr {
+                    if bytes[j] == b']' {
+                        in_attr = false;
+                    }
+                    j += 1;
+                    continue;
+                }
+                if bytes[j] == b'{' {
+                    depth += 1;
+                    j += 1;
+                } else if bytes[j] == b'}' {
+                    j += 1;
+                    if depth <= 1 {
+                        break;
+                    }
+                    depth -= 1;
+                } else if depth == 0 && bytes[j] == b';' {
+                    j += 1;
+                    break;
+                } else {
+                    j += 1;
+                }
+            }
+            i = j;
+            continue;
+        }
+        let ch = src[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn compact_whitespace_literal_safe(src: &str) -> String {
+    let bytes = src.as_bytes();
+    let n = bytes.len();
+    let mut out = String::with_capacity(n);
+    let mut i = 0usize;
+    let mut pending_ws = false;
+
+    let is_tight_left = |b: u8| matches!(b, b';' | b'{' | b'}' | b'(' | b'[' | b',');
+    let is_tight_right = |b: u8| matches!(b, b';' | b'{' | b'}' | b')' | b']' | b',');
+
+    while i < n {
+        if let Some(end) = skip_literal_at(bytes, i) {
+            if pending_ws && !out.is_empty() && !is_tight_left(*out.as_bytes().last().unwrap()) {
+                out.push(' ');
+            }
+            pending_ws = false;
+            out.push_str(&src[i..end]);
+            i = end;
+            continue;
+        }
+        let b = bytes[i];
+        if b.is_ascii_whitespace() {
+            pending_ws = true;
+            i += 1;
+            continue;
+        }
+        if pending_ws && !out.is_empty() {
+            let prev = *out.as_bytes().last().unwrap();
+            if b == b'#' {
+                out.push('\n');
+            } else if !is_tight_left(prev) && !is_tight_right(b) {
+                out.push(' ');
+            }
+        }
+        pending_ws = false;
+        let ch = src[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    if !out.ends_with('\n') {
+        out.push('\n');
+    }
+    out
 }
 
 fn try_char_literal_end(bytes: &[u8], start: usize) -> Option<usize> {
@@ -693,3 +899,43 @@ fn main() {
     }
 }
 "#;
+
+#[cfg(test)]
+mod tests {
+    use super::strip_comments_and_compact;
+
+    #[test]
+    fn minifier_strips_cfg_test_and_preserves_raw_strings_and_char_literals() {
+        let src = r####"
+// top comment
+pub fn keep_me<'a>(s: &'a str) -> &'a str {
+    let raw = r#"/* not a comment */ #[cfg(test)] { "}" }"#;
+    let c = '}';
+    if s.is_empty() && c == '}' {
+        return raw;
+    }
+    s
+}
+
+#[cfg(test)]
+#[allow(dead_code)]
+mod tests {
+    #[test]
+    fn dummy() {
+        let trick = r#" } "#;
+        assert!(!trick.is_empty());
+    }
+}
+
+pub const AFTER: usize = 42;
+"####;
+        let out = strip_comments_and_compact(src);
+        assert!(out.contains("pub fn keep_me<'a>"));
+        assert!(out.contains(r##"r#"/* not a comment */ #[cfg(test)] { "}" }"#"##));
+        assert!(out.contains("let c = '}';"));
+        assert!(out.contains("pub const AFTER: usize = 42;"));
+        assert!(!out.contains("mod tests"));
+        assert!(!out.contains("fn dummy"));
+        assert!(!out.contains("top comment"));
+    }
+}

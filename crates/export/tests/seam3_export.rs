@@ -101,6 +101,10 @@ fn bundled_submission_compiles_with_standalone_rustc_and_fits_100k_char_limit() 
 
     let char_count = source.chars().count();
     assert!(
+        char_count < 75_000,
+        "compacted exported source must leave generous RHEA headroom (< 75,000 chars), got {char_count}"
+    );
+    assert!(
         char_count < MAX_CODINGAME_SOURCE_CHARS,
         "exported source must be strictly < {MAX_CODINGAME_SOURCE_CHARS} chars, got {char_count}"
     );

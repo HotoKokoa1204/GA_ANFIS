@@ -3,6 +3,8 @@
 pub mod checkpoint;
 pub mod engine;
 pub mod stage1;
+pub mod stage2;
+pub mod training;
 
 pub use checkpoint::{CheckpointError, WeightCheckpoint};
 pub use engine::{
@@ -13,4 +15,15 @@ pub use stage1::{
     evaluate_solo_track, evolve_stage1_anfis_racer, evolve_stage1_racer,
     evolve_stage1_racer_on_tracks, AnfisRacerFactory, Stage1Config, Stage1Evaluator, Stage1Report,
     TrackEvalResult,
+};
+pub use stage2::{
+    build_mixed_opponent_pool, evaluate_2v2_match, evolve_stage2_anfis_blocker,
+    evolve_stage2_blocker_on_tracks, evolve_stage2_mlp_blocker, AnfisBlockerAdapter,
+    AnfisBlockerFactory, MatchEvalResult, MlpBlockerAdapter, MlpBlockerFactory, OpponentEntry,
+    OpponentKind, Stage2Config, Stage2Evaluator, Stage2Report,
+};
+pub use training::{
+    load_vector_params_json, run_anfis_pipeline, run_default_training_suite, run_mlp_pipeline,
+    run_training_suite, save_vector_params_json, ModelSelection, SeedRunResult, TrainingBundle,
+    TrainingConfig, DEFAULT_SEEDS,
 };

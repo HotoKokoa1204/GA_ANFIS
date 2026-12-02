@@ -1,0 +1,10 @@
+[package]
+name = "ga"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+sim = { path = "../sim" }
+anfis = { path = "../anfis" }
+controller = { path = "../controller" }
+baselines = { path = "../baselines" }

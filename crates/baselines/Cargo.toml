@@ -1,0 +1,8 @@
+[package]
+name = "baselines"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+sim = { path = "../sim" }
+controller = { path = "../controller" }

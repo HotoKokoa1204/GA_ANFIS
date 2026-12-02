@@ -1,0 +1,9 @@
+[package]
+name = "controller"
+version.workspace = true
+edition.workspace = true
+
+# Pure std + core workspace crates only (ADR-0003): no external dependencies allowed.
+[dependencies]
+sim = { path = "../sim" }
+anfis = { path = "../anfis" }

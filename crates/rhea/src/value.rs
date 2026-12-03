@@ -1,5 +1,5 @@
 use anfis::{AnfisError, AnfisSpec, MembershipFunction, SugenoAnfis, MAX_TERMINAL_VALUE};
-use controller::{leading_pod, signed_angle_rad, unit_or_zero, V_MAX};
+use controller::{leading_pod, unit_or_zero, V_MAX};
 use sim::{FinishReason, MatchStatus, PodState, SimState, Vec2, SHIELD_LOCKOUT_TURNS};
 
 pub const TERMINAL_WIN_SCORE: f64 = 1.0e9;
@@ -46,23 +46,41 @@ fn team_boost_reserve(state: &SimState, team: usize) -> f64 {
     }
 }
 
-fn team_avg_lockout(state: &SimState, team: usize) -> f64 {
-    let mut sum = 0.0;
+fn team_shield_lock_ratio(
+    state: &SimState,
+    team: usize,
+    horizon: usize,
+    locked_steps_in_horizon: usize,
+) -> f64 {
+    let mut final_cd = 0usize;
     let mut count = 0usize;
     for pod in state.pods().iter().filter(|p| p.team == team) {
-        sum += pod.shield_cooldown as f64;
+        final_cd += pod.shield_cooldown as usize;
         count += 1;
     }
     if count == 0 {
-        0.0
-    } else {
-        (sum / (count as f64)) / (SHIELD_LOCKOUT_TURNS as f64)
+        return 0.0;
     }
+    let denom = count * (horizon + SHIELD_LOCKOUT_TURNS as usize).max(1);
+    ((locked_steps_in_horizon + final_cd) as f64 / (denom as f64)).clamp(0.0, 1.0)
 }
 
 /// Extracts the 4 bounded, NaN-free normalized tactical features (`[-1, 1]`) for `ValueAnfis`
-/// from terminal lookahead state `state` for `team` (gracefully degrading for 1v1 without teammate).
+/// from terminal state `state` for `team` without rollout lockout history.
 pub fn extract_value_features(state: &SimState, team: usize) -> [f64; 4] {
+    extract_value_features_with_lockout(state, team, 0, 0, 0)
+}
+
+/// Extracts the 4 bounded normalized tactical features (`[-1, 1]`), incorporating cumulative
+/// engine-lockout turns observed during the `horizon`-step rollout so `SHIELD` activations inside
+/// early rollout steps remain physically visible even after their 3-turn cooldown expires at `t=H`.
+pub fn extract_value_features_with_lockout(
+    state: &SimState,
+    team: usize,
+    horizon: usize,
+    my_locked_steps: usize,
+    opp_locked_steps: usize,
+) -> [f64; 4] {
     let cps = &state.track().checkpoints;
     let my_pods: Vec<&PodState> = state.pods().iter().filter(|p| p.team == team).collect();
     let opp_pods: Vec<&PodState> = state.pods().iter().filter(|p| p.team != team).collect();
@@ -79,32 +97,47 @@ pub fn extract_value_features(state: &SimState, team: usize) -> [f64; 4] {
         _ => 0.0,
     };
 
-    let opp_racer = leading_pod(&opp_pods, cps);
-    let x1_opp_disrupt = match opp_racer {
-        Some(enemy) if !cps.is_empty() => {
+    let chaser = if my_pods.len() >= 2 {
+        let my_racer_id = leading_pod(&my_pods, cps).map(|p| p.id);
+        my_pods.iter().copied().find(|p| Some(p.id) != my_racer_id)
+    } else {
+        my_pods.first().copied()
+    };
+
+    let x1_opp_disrupt = if !opp_pods.is_empty() && !cps.is_empty() {
+        let mut sum_misalign = 0.0;
+        let mut sum_prox = 0.0;
+        let mut max_prox = 0.0_f64;
+        for &enemy in &opp_pods {
             let opp_cp = cps[enemy.next_checkpoint_id % cps.len()];
             let opp_dir = unit_or_zero(opp_cp - enemy.pos);
-            let enemy_misalign = (-(enemy.vel.dot(opp_dir) / V_MAX)).clamp(-1.0, 1.0);
-            if my_pods.len() >= 2 {
-                let my_racer_id = leading_pod(&my_pods, cps).map(|p| p.id);
-                let blocker = my_pods.iter().copied().find(|p| Some(p.id) != my_racer_id);
-                if let Some(b) = blocker {
-                    let dist_to_enemy = b.pos.dist(enemy.pos);
-                    let proximity = (1.0 - (dist_to_enemy / 4_000.0)).clamp(0.0, 1.0);
-                    let in_front = signed_angle_rad(opp_dir, b.pos - enemy.pos).cos().clamp(-1.0, 1.0);
-                    (0.5 * enemy_misalign + 0.5 * proximity * in_front).clamp(-1.0, 1.0)
-                } else {
-                    enemy_misalign
-                }
-            } else {
-                enemy_misalign
+            let misalign = (-(enemy.vel.dot(opp_dir) / V_MAX)).clamp(-1.0, 1.0);
+            sum_misalign += misalign;
+            if let Some(c) = chaser {
+                let dist = c.pos.dist(enemy.pos);
+                let prox = (1.0 - (dist / PROGRESS_DIST_SCALE)).clamp(0.0, 1.0);
+                sum_prox += prox;
+                max_prox = max_prox.max(prox);
             }
         }
-        _ => 0.0,
+        let n = opp_pods.len() as f64;
+        let avg_misalign = sum_misalign / n;
+        if chaser.is_some() {
+            let avg_prox = sum_prox / n;
+            let prox_agg = 0.65 * max_prox + 0.35 * avg_prox;
+            let prox_signed = 2.0 * prox_agg - 1.0;
+            (0.5 * avg_misalign + 0.5 * prox_signed).clamp(-1.0, 1.0)
+        } else {
+            avg_misalign.clamp(-1.0, 1.0)
+        }
+    } else {
+        0.0
     };
 
     let x2_boost_edge = (team_boost_reserve(state, team) - team_boost_reserve(state, opp_team)).clamp(-1.0, 1.0);
-    let x3_shield_health = (team_avg_lockout(state, opp_team) - team_avg_lockout(state, team)).clamp(-1.0, 1.0);
+    let my_lock = team_shield_lock_ratio(state, team, horizon, my_locked_steps);
+    let opp_lock = team_shield_lock_ratio(state, opp_team, horizon, opp_locked_steps);
+    let x3_shield_health = (opp_lock - my_lock).clamp(-1.0, 1.0);
 
     [
         if x0_racer_align.is_finite() { x0_racer_align } else { 0.0 },
@@ -170,6 +203,19 @@ impl ValueAnfis {
     /// Terminal lap wins/losses override all tactical shaping with `±1e9` when `allow_lap_override`
     /// is `true` (must be `false` during unknown Lap-1 1v1 simulation to prevent false lap wins).
     pub fn score_state(&self, state: &SimState, team: usize, allow_lap_override: bool) -> f64 {
+        self.score_state_with_lockout(state, team, allow_lap_override, 0, 0, 0)
+    }
+
+    /// Scores terminal state `state` after an `H`-step rollout with cumulative Shield lockout counts.
+    pub fn score_state_with_lockout(
+        &self,
+        state: &SimState,
+        team: usize,
+        allow_lap_override: bool,
+        horizon: usize,
+        my_locked_steps: usize,
+        opp_locked_steps: usize,
+    ) -> f64 {
         let timeout = state.config().timeout_turns;
         if state.turns_without_checkpoint(team) >= timeout {
             return -TERMINAL_WIN_SCORE + TERMINAL_TURN_BONUS * (state.turn() as f64);
@@ -203,7 +249,13 @@ impl ValueAnfis {
         } else {
             0.0
         };
-        let feats = extract_value_features(state, team);
+        let feats = extract_value_features_with_lockout(
+            state,
+            team,
+            horizon,
+            my_locked_steps,
+            opp_locked_steps,
+        );
         let tactical = self
             .anfis
             .evaluate(&feats)

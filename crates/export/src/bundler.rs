@@ -144,14 +144,44 @@ pub fn write_submission_with_options(
 
 fn stitch_sim() -> Result<String, ExportError> {
     let physics = rewrite_module(&inject_sim_set_turn(SIM_PHYSICS)?, "sim", false);
-    let track = rewrite_module(SIM_TRACK, "sim", false);
+    let track_trimmed = strip_offline_track_generators(SIM_TRACK)?;
+    let track = rewrite_module(&track_trimmed, "sim", false);
     let vec2 = rewrite_module(SIM_VEC2, "sim", false);
 
-    let mut lib = strip_comments_and_compact(SIM_LIB);
+    let sim_lib_trimmed = strip_offline_sim_lib_exports(SIM_LIB)?;
+    let mut lib = strip_comments_and_compact(&sim_lib_trimmed);
     lib = inline_mod(&lib, "pub mod physics;", &physics, true)?;
     lib = inline_mod(&lib, "pub mod track;", &track, true)?;
     lib = inline_mod(&lib, "pub mod vec2;", &vec2, true)?;
     Ok(lib)
+}
+
+fn strip_offline_track_generators(track_src: &str) -> Result<String, ExportError> {
+    let cutoff = "pub fn generate_track(";
+    let head = track_src
+        .split_once(cutoff)
+        .map(|(before, _)| before)
+        .ok_or_else(|| ExportError::Bundler("missing generate_track cutoff in sim/src/track.rs".to_string()))?;
+    let body_start = head
+        .find("#[derive(Debug, Clone)]\n")
+        .or_else(|| head.find("#[derive(Debug, Clone)]\r\n"))
+        .ok_or_else(|| ExportError::Bundler("missing Xorshift64 derive in sim/src/track.rs".to_string()))?;
+    Ok(format!("use crate::vec2::Vec2;\n{}", &head[body_start..]))
+}
+
+fn strip_offline_sim_lib_exports(lib_src: &str) -> Result<String, ExportError> {
+    let start_anchor = "pub use track::{";
+    let start = lib_src
+        .find(start_anchor)
+        .ok_or_else(|| ExportError::Bundler("missing pub use track in sim/src/lib.rs".to_string()))?;
+    let end_rel = lib_src[start..]
+        .find("};")
+        .ok_or_else(|| ExportError::Bundler("missing track re-export end in sim/src/lib.rs".to_string()))?;
+    Ok(format!(
+        "{}pub use track::{{Track, Xorshift64}};{}",
+        &lib_src[..start],
+        &lib_src[start + end_rel + 2..]
+    ))
 }
 
 fn stitch_anfis() -> Result<String, ExportError> {

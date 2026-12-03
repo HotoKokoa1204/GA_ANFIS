@@ -201,6 +201,17 @@ where
         let mut pop: Vec<Vec<Vec<StepAction>>> = Vec::with_capacity(self.config.population_size);
         pop.push(shifted_plan);
         pop.push(reactive_plan.clone());
+        // Seed 2~3 unbiased random legal trajectories (including single-pod factorized
+        // perturbations in 2v2 so one pod exploring doesn't get discarded due to teammate noise).
+        let num_random = self.config.population_size.saturating_sub(2).min(3);
+        for r_idx in 0..num_random {
+            let mut rnd = self.random_legal_plan(state, &my_indices, h, max_thrust);
+            if n_pods >= 2 && r_idx > 0 {
+                let keep_slot = (r_idx - 1) % n_pods;
+                rnd[keep_slot] = reactive_plan[keep_slot].clone();
+            }
+            pop.push(rnd);
+        }
         while pop.len() < self.config.population_size {
             let mut mutated = reactive_plan.clone();
             self.mutate_plan(&mut mutated, state, &my_indices, max_thrust, true);
@@ -240,16 +251,18 @@ where
 
         let best_plan = pop[best_idx].clone();
         self.prev_plan = best_plan.clone();
-        let team_boost_avail = team_has_boost(state, team);
+        let mut team_boost_avail = team_has_boost(state, team);
+        let shared = state.config().shared_team_boost;
         my_indices
             .iter()
             .enumerate()
             .map(|(slot, &pod_idx)| {
                 let pod = &state.pods()[pod_idx];
-                (
-                    pod_idx,
-                    best_plan[slot][0].to_pod_command(pod, max_thrust, team_boost_avail),
-                )
+                let cmd = best_plan[slot][0].to_pod_command(pod, max_thrust, team_boost_avail);
+                if shared && matches!(cmd.action, Action::Boost) {
+                    team_boost_avail = false;
+                }
+                (pod_idx, cmd)
             })
             .collect()
     }
@@ -279,10 +292,12 @@ where
         let mut sim = state.clone();
         let mut plan = vec![Vec::with_capacity(horizon); my_indices.len()];
         let mut assigner = RoleAssigner::new();
+        let shared_boost = state.config().shared_team_boost;
         for _step in 0..horizon {
             let pods = sim.pods();
             let roles = assign_roles_for_team(&mut assigner, sim.turn(), pods, my_indices, &sim.track().checkpoints);
             let mut cmds = vec![PodCommand::new(0, 0, Action::Thrust(0)); pods.len()];
+            let mut step_shared_boost_used = false;
             for (slot, &idx) in my_indices.iter().enumerate() {
                 let obs = PodObservation::new(&sim, idx, roles[slot])
                     .with_blind_lap1(self.config.blind_lap1_single_cp);
@@ -293,6 +308,13 @@ where
                 if max_thrust > 100 {
                     if let Action::Thrust(t) = cmd.action {
                         cmd.action = Action::Thrust((t * max_thrust) / 100);
+                    }
+                }
+                if shared_boost && matches!(cmd.action, Action::Boost) {
+                    if step_shared_boost_used {
+                        cmd.action = Action::Thrust(max_thrust);
+                    } else {
+                        step_shared_boost_used = true;
                     }
                 }
                 plan[slot].push(StepAction::from_pod_command(&pods[idx], &cmd, max_thrust));
@@ -395,14 +417,65 @@ where
     ) -> Vec<Vec<StepAction>> {
         let n_pods = p1.len();
         let h = p1[0].len();
-        let mut child = p1.to_vec();
+        let mut child = Vec::with_capacity(n_pods);
         for slot in 0..n_pods {
-            let cut = self.rng.gen_range_usize(1, h + 1);
-            for t in cut..h {
-                child[slot][t] = p2[slot][t];
-            }
+            let (first, second) = if self.rng.next_f64() < 0.5 {
+                (&p1[slot], &p2[slot])
+            } else {
+                (&p2[slot], &p1[slot])
+            };
+            let cut = self.rng.gen_range_usize(0, h + 1);
+            let mut seq = first.clone();
+            seq[cut..h].copy_from_slice(&second[cut..h]);
+            child.push(seq);
         }
         child
+    }
+
+    fn random_legal_plan(
+        &mut self,
+        state: &SimState,
+        my_indices: &[usize],
+        horizon: usize,
+        max_thrust: i32,
+    ) -> Vec<Vec<StepAction>> {
+        let shared = state.config().shared_team_boost;
+        let mut boost_used_team = !team_has_boost(state, state.pods()[my_indices[0]].team);
+        let mut plan = Vec::with_capacity(my_indices.len());
+        for &pod_idx in my_indices {
+            let pod = &state.pods()[pod_idx];
+            let mut pod_boost_used = pod.boost_used || (shared && boost_used_team);
+            let mut cd = pod.shield_cooldown;
+            let mut seq = Vec::with_capacity(horizon);
+            for _ in 0..horizon {
+                let delta_angle_deg = self.rng.gen_range_f64(-MAX_TURN_DEG, MAX_TURN_DEG);
+                let thrust = if self.rng.next_f64() < 0.5 {
+                    max_thrust
+                } else {
+                    self.rng.gen_range_usize(0, (max_thrust.max(0) as usize) + 1) as i32
+                };
+                let mut special = SpecialAction::None;
+                if cd == 0 {
+                    let r = self.rng.next_f64();
+                    let can_boost = !pod_boost_used && !(shared && boost_used_team);
+                    if can_boost && r < 0.08 {
+                        special = SpecialAction::Boost;
+                        pod_boost_used = true;
+                        if shared {
+                            boost_used_team = true;
+                        }
+                    } else if r < 0.14 {
+                        special = SpecialAction::Shield;
+                        cd = sim::SHIELD_LOCKOUT_TURNS;
+                    }
+                } else {
+                    cd -= 1;
+                }
+                seq.push(StepAction::new(delta_angle_deg, thrust, special));
+            }
+            plan.push(seq);
+        }
+        plan
     }
 
     fn mutate_plan(
@@ -413,17 +486,26 @@ where
         max_thrust: i32,
         heavy: bool,
     ) {
-        let mut boost_used_team = !team_has_boost(state, state.pods()[my_indices[0]].team);
         let shared = state.config().shared_team_boost;
+        let mut boost_used_team = !team_has_boost(state, state.pods()[my_indices[0]].team)
+            || (shared && plan.iter().flatten().any(|a| a.special == SpecialAction::Boost));
         let h = plan[0].len();
         for (slot, &pod_idx) in my_indices.iter().enumerate() {
             let pod = &state.pods()[pod_idx];
-            let mut pod_boost_used = pod.boost_used || (shared && boost_used_team);
+            let mut pod_boost_used = pod.boost_used
+                || (shared && boost_used_team)
+                || plan[slot].iter().any(|a| a.special == SpecialAction::Boost);
             let mut cd = pod.shield_cooldown;
             let mutate_count = if heavy { h } else { 1 + self.rng.gen_range_usize(0, 2) };
             for _ in 0..mutate_count {
                 let step = self.rng.gen_range_usize(0, h);
                 let action = &mut plan[slot][step];
+                if action.special == SpecialAction::Boost {
+                    pod_boost_used = pod.boost_used;
+                    if shared {
+                        boost_used_team = !team_has_boost(state, pod.team);
+                    }
+                }
                 let d_ang = self.rng.gen_range_f64(-14.0, 14.0);
                 action.delta_angle_deg =
                     (action.delta_angle_deg + d_ang).clamp(-MAX_TURN_DEG, MAX_TURN_DEG);
@@ -434,7 +516,7 @@ where
                     action.thrust = (action.thrust + dt).clamp(0, max_thrust);
                 }
 
-                // Mask Boost when unavailable or shield cooldown > 0 (Q8.2).
+                // Only enforce physical Shield cooldown and Boost availability; no distance bias.
                 let can_special = cd == 0;
                 if can_special && self.rng.next_f64() < 0.12 {
                     let can_boost = !pod_boost_used && !(shared && boost_used_team);
@@ -451,13 +533,20 @@ where
                     action.special = SpecialAction::None;
                 }
             }
-            // Also keep valid cooldown approximation along steps.
+            // Enforce physical cooldown and single-use Boost legality along horizon steps.
+            let mut seen_slot_boost = pod.boost_used;
             for step_act in &mut plan[slot] {
                 if cd > 0 {
                     if step_act.special == SpecialAction::Boost || step_act.special == SpecialAction::Shield {
                         step_act.special = SpecialAction::None;
                     }
                     cd -= 1;
+                } else if step_act.special == SpecialAction::Boost {
+                    if seen_slot_boost {
+                        step_act.special = SpecialAction::None;
+                    } else {
+                        seen_slot_boost = true;
+                    }
                 } else if step_act.special == SpecialAction::Shield {
                     cd = sim::SHIELD_LOCKOUT_TURNS;
                 }
@@ -494,23 +583,31 @@ where
             .collect();
         let max_thrust = sim.config().max_thrust;
         let shared_boost = sim.config().shared_team_boost;
+        let mut my_locked_steps = 0usize;
+        let mut opp_locked_steps = 0usize;
 
         for (step, opp_step) in opp_actions.iter().enumerate() {
-            let team_boost_avail = if shared_boost {
-                sim.pods()
-                    .iter()
-                    .filter(|p| p.team == my_team)
-                    .all(|p| !p.boost_used)
-            } else {
-                true
-            };
+            let mut team_boost_avail = team_has_boost(&sim, my_team);
             let mut cmds = vec![PodCommand::new(0, 0, Action::Thrust(0)); sim.pods().len()];
             for (slot, &idx) in my_indices.iter().enumerate() {
-                cmds[idx] = plan[slot][step].to_pod_command(&sim.pods()[idx], max_thrust, team_boost_avail);
+                let cmd = plan[slot][step].to_pod_command(&sim.pods()[idx], max_thrust, team_boost_avail);
+                if shared_boost && matches!(cmd.action, Action::Boost) {
+                    team_boost_avail = false;
+                }
+                cmds[idx] = cmd;
             }
             for (opp_slot, &idx) in opp_indices.iter().enumerate() {
                 if let Some(&cmd) = opp_step.get(opp_slot) {
                     cmds[idx] = cmd;
+                }
+            }
+            for (idx, pod) in sim.pods().iter().enumerate() {
+                if pod.shield_cooldown > 0 || matches!(cmds[idx].action, Action::Shield) {
+                    if pod.team == my_team {
+                        my_locked_steps += 1;
+                    } else {
+                        opp_locked_steps += 1;
+                    }
                 }
             }
             sim.advance_turn(&cmds);
@@ -524,7 +621,14 @@ where
         }
 
         let allow_lap_override = !self.config.blind_lap1_single_cp;
-        self.value_fn.score_state(&sim, my_team, allow_lap_override)
+        self.value_fn.score_state_with_lockout(
+            &sim,
+            my_team,
+            allow_lap_override,
+            opp_actions.len(),
+            my_locked_steps,
+            opp_locked_steps,
+        )
     }
 }
 

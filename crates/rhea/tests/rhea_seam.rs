@@ -1,8 +1,9 @@
 use anfis::{AnfisSpec, MAX_TERMINAL_VALUE};
 use baselines::{VectorHeuristicController, VectorHeuristicParams};
 use rhea::{
-    continuous_pod_progress, extract_value_features, RheaConfig, RheaPlanner, SearchBudget,
-    SpecialAction, StepAction, ValueAnfis, TERMINAL_WIN_SCORE,
+    continuous_pod_progress, extract_value_features, extract_value_features_with_lockout,
+    RheaConfig, RheaPlanner, SearchBudget, SpecialAction, StepAction, ValueAnfis,
+    TERMINAL_WIN_SCORE,
 };
 use sim::{
     generate_training_tracks, Action, MatchConfig, PodCommand, PodState, SimState, Track, Vec2,
@@ -152,4 +153,141 @@ fn rhea_handles_legend_200_thrust_shared_boost_and_headon_shield_lookahead() {
     locked_pod.shield_cooldown = 0;
     locked_pod.boost_used = true;
     assert_eq!(step.to_pod_command(&locked_pod, 200, true).action, Action::Thrust(200));
+}
+
+#[test]
+fn shield_lockout_horizon_accounting_and_mapwide_dual_enemy_x1_have_no_blind_spots() {
+    // 1. Step-0 Shield (4 turns locked inside H=5, final_cd=0) vs Step-4 Shield (1 turn locked,
+    // final_cd=3) must yield identical non-zero engine-lockout feature x3 < 0.
+    let track = generate_training_tracks()[0].clone();
+    let p0 = PodState::new(0, 0, Vec2::new(4000.0, 4500.0), 1);
+    let mut p1_early = PodState::new(1, 0, Vec2::new(2000.0, 4500.0), 1);
+    p1_early.shield_cooldown = 0;
+    let mut p1_late = p1_early.clone();
+    p1_late.shield_cooldown = 3;
+    let o0 = PodState::new(0, 1, Vec2::new(10000.0, 4500.0), 1);
+    let o1 = PodState::new(1, 1, Vec2::new(12000.0, 4500.0), 1);
+
+    let s_early = SimState::from_pods(
+        track.clone(),
+        vec![p0.clone(), p1_early, o0.clone(), o1.clone()],
+        MatchConfig::legend_2v2(),
+    );
+    let s_late = SimState::from_pods(
+        track.clone(),
+        vec![p0.clone(), p1_late, o0.clone(), o1.clone()],
+        MatchConfig::legend_2v2(),
+    );
+    let f_early = extract_value_features_with_lockout(&s_early, 0, 5, 4, 0);
+    let f_late = extract_value_features_with_lockout(&s_late, 0, 5, 1, 0);
+    assert!(
+        f_early[3] < -0.2 && (f_early[3] - f_late[3]).abs() < 1e-12,
+        "early={:?}, late={:?}",
+        f_early[3],
+        f_late[3]
+    );
+
+    // 2. x1 must vary smoothly at dist > 4,000 and respond to EITHER enemy pod moving.
+    let mut blocker_near = PodState::new(1, 0, Vec2::new(5000.0, 4500.0), 1); // 7000 from o0, 9000 from o1
+    blocker_near.passed_checkpoints = 0;
+    let mut p0_ahead = p0.clone();
+    p0_ahead.passed_checkpoints = 1;
+    let mut o0_far = o0;
+    o0_far.pos = Vec2::new(12000.0, 4500.0);
+    let mut o1_far = o1;
+    o1_far.pos = Vec2::new(14000.0, 4500.0);
+
+    let sim_near = SimState::from_pods(
+        track.clone(),
+        vec![p0_ahead.clone(), blocker_near, o0_far.clone(), o1_far.clone()],
+        MatchConfig::legend_2v2(),
+    );
+    let blocker_far = PodState::new(1, 0, Vec2::new(0.0, 4500.0), 1); // 12000 from o0, 14000 from o1
+    let sim_far = SimState::from_pods(
+        track.clone(),
+        vec![p0_ahead.clone(), blocker_far, o0_far.clone(), o1_far],
+        MatchConfig::legend_2v2(),
+    );
+    let x1_near = extract_value_features(&sim_near, 0)[1];
+    let x1_far = extract_value_features(&sim_far, 0)[1];
+    assert!(
+        x1_near > x1_far + 0.05,
+        "expected map-wide x1 gradient >4000u: near={x1_near}, far={x1_far}"
+    );
+
+    // Moving the second enemy closer also increases x1 (dual-enemy awareness).
+    let mut o1_closer = o0_far.clone();
+    o1_closer.id = 1;
+    o1_closer.pos = Vec2::new(7000.0, 4500.0);
+    let sim_o1_closer = SimState::from_pods(
+        track,
+        vec![p0_ahead, PodState::new(1, 0, Vec2::new(5000.0, 4500.0), 1), o0_far, o1_closer],
+        MatchConfig::legend_2v2(),
+    );
+    let x1_o1_closer = extract_value_features(&sim_o1_closer, 0)[1];
+    assert!(
+        x1_o1_closer > x1_near,
+        "expected x1 to react to second enemy pod: o1_closer={x1_o1_closer}, base={x1_near}"
+    );
+}
+
+#[derive(Clone, Copy)]
+struct ZeroThrustDummy;
+
+impl controller::Controller for ZeroThrustDummy {
+    fn control_continuous(&self, _obs: &controller::PodObservation<'_>) -> controller::ContinuousControl {
+        controller::ContinuousControl {
+            delta_angle_deg: 0.0,
+            thrust: 0,
+        }
+    }
+}
+
+#[test]
+fn legend_rhea_never_double_boosts_and_random_seeds_escape_zero_thrust_blocker_prior() {
+    let track = generate_training_tracks()[0].clone();
+    let cp1 = track.checkpoints[1];
+    let cp0 = track.checkpoints[0];
+    let dir = (cp1 - cp0) * (1.0 / cp0.dist(cp1).max(1.0));
+    let ang = sim::wrap_deg_360(dir.angle_deg());
+
+    let mut p0 = PodState::new(0, 0, cp0, 1);
+    p0.angle_deg = ang;
+    let mut p1 = PodState::new(1, 0, cp0 - dir * 2000.0, 1);
+    p1.angle_deg = ang;
+    let mut o0 = PodState::new(0, 1, cp0 + dir * 2500.0, 1);
+    o0.angle_deg = ang;
+    let mut o1 = PodState::new(1, 1, cp0 + dir * 1800.0, 1);
+    o1.angle_deg = ang;
+
+    let sim = SimState::from_pods(track, vec![p0, p1, o0, o1], MatchConfig::legend_2v2());
+    let val = ValueAnfis::from_genes(&ValueAnfis::default_prior_genes()).unwrap();
+    let ctrl = VectorHeuristicController::new(VectorHeuristicParams::default());
+
+    // Even with a 0-thrust Blocker prior, random legal seeds escape 0-thrust and never double-BOOST.
+    let mut planner = RheaPlanner::new(
+        ctrl,
+        ZeroThrustDummy,
+        ctrl,
+        ctrl,
+        val,
+        RheaConfig {
+            horizon: 5,
+            population_size: 8,
+            budget: SearchBudget::Rollouts(40),
+            seed: 99,
+            blind_lap1_single_cp: false,
+        },
+    );
+    let cmds = planner.decide_team(&sim, 0);
+    assert_eq!(cmds.len(), 2);
+    let boosts = cmds.iter().filter(|(_, c)| matches!(c.action, Action::Boost)).count();
+    assert!(boosts <= 1, "Legend shared BOOST fired {boosts} times in one turn");
+    // Blocker (pod 1) should escape the 0-thrust prior via random exploration toward enemies/map.
+    let blocker_cmd = cmds.iter().find(|(idx, _)| *idx == 1).unwrap().1;
+    assert_ne!(
+        blocker_cmd.action,
+        Action::Thrust(0),
+        "expected random exploration to escape 0-thrust dummy blocker prior"
+    );
 }

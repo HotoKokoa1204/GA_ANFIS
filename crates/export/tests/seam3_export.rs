@@ -647,7 +647,7 @@ fn rhea_bundle_compiles_under_100k_uses_legend_200_thrust_and_meets_latency() {
     let parsed_vg = parse_value_checkpoint_json(&sample_json).expect("parse value checkpoint");
     let weights = default_trained_weights()
         .with_value_genes(parsed_vg)
-        .expect("attach 93 value genes");
+        .expect("attach 82 value genes");
 
     let src = bundle_submission_with_options(
         &weights,

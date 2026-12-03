@@ -67,7 +67,7 @@ impl Default for CliOptions {
             hof: false,
             bilevel: false,
             bilevel_rollouts: 40,
-            bilevel_evals: 240,
+            bilevel_evals: 2200,
             legend: false,
             eta_start: 10.0,
             eta_end: 100.0,
@@ -107,7 +107,7 @@ fn print_usage() {
          \t--hof              Enable sliding-window Hall-of-Fame opponents in Stage 2\n\
          \t--bilevel          Run Stage B bi-level RHEA + ValueAnfis evolution after Stage 2\n\
          \t--bilevel-rollouts <N> Proxy RHEA rollouts per turn during bi-level training (default: 40)\n\
-         \t--bilevel-evals <N>    Max evaluations for bi-level ValueAnfis evolution (default: 240)\n\
+         \t--bilevel-evals <N>    Max evaluations for bi-level ValueAnfis evolution (default: 2200)\n\
          \t--legend           Use Gold/Legend 2v2 rules (max_thrust=200, shared team Boost)\n\
          \t--eta-start <F>    Initial polynomial mutation eta for annealing (default: 10.0)\n\
          \t--eta-end <F>      Final polynomial mutation eta for annealing (default: 100.0)\n\
@@ -481,7 +481,8 @@ fn run_cli() -> Result<(), String> {
                 "bi-level training requires Stage 2 blocker_genes on best ANFIS checkpoint"
                     .to_string()
             })?;
-            let bi_tracks = &tracks[..tracks.len().min(6)];
+            let val_tracks = tracks.to_vec();
+            let bi_batch = tracks.len().clamp(1, 8);
             let bi_cfg = BilevelConfig {
                 rollout_budget: opts.bilevel_rollouts,
                 max_turns_per_match: opts.max_turns.min(400),
@@ -489,10 +490,13 @@ fn run_cli() -> Result<(), String> {
                 optimizer: opts.optimizer,
                 max_evaluations: opts.bilevel_evals,
                 seed: best.seed,
+                dynamic_tracks: true,
+                crn_rotate_every: opts.rotate_every.max(1),
+                dynamic_batch_size: bi_batch,
                 ..BilevelConfig::default()
             };
             let bi_res = evolve_bilevel_value_anfis_with_progress(
-                bi_tracks.to_vec(),
+                val_tracks,
                 &best.checkpoint.racer_genes,
                 blocker,
                 bundle.tuned_vector_params,

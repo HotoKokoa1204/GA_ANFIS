@@ -6,7 +6,7 @@ pub mod value;
 
 pub use planner::{RheaConfig, RheaPlanner, SearchBudget, SpecialAction, StepAction, HORIZON};
 pub use value::{
-    continuous_pod_progress, extract_value_features, extract_value_features_with_lockout,
-    team_continuous_progress, ValueAnfis, PROGRESS_CHECKPOINT_WEIGHT, PROGRESS_DIST_SCALE,
-    TERMINAL_TURN_BONUS, TERMINAL_WIN_SCORE,
+    continuous_pod_progress, extract_race_features, extract_space_features,
+    team_continuous_progress, ValueAnfis, LOCK_TURN_NORM_SCALE, PROGRESS_CHECKPOINT_WEIGHT,
+    PROGRESS_DIST_SCALE, TERMINAL_TURN_BONUS, TERMINAL_WIN_SCORE,
 };

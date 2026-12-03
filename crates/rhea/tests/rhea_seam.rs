@@ -1,27 +1,31 @@
-use anfis::{AnfisSpec, MAX_TERMINAL_VALUE};
+use anfis::{AnfisSpec, MAX_TERMINAL_RACE_VALUE, MAX_TERMINAL_SPACE_VALUE, MAX_TERMINAL_VALUE};
 use baselines::{VectorHeuristicController, VectorHeuristicParams};
 use rhea::{
-    continuous_pod_progress, extract_value_features, extract_value_features_with_lockout,
-    RheaConfig, RheaPlanner, SearchBudget, SpecialAction, StepAction, ValueAnfis,
-    TERMINAL_WIN_SCORE,
+    continuous_pod_progress, extract_race_features, extract_space_features, RheaConfig,
+    RheaPlanner, SearchBudget, SpecialAction, StepAction, ValueAnfis, TERMINAL_WIN_SCORE,
 };
 use sim::{
     generate_training_tracks, Action, MatchConfig, PodCommand, PodState, SimState, Track, Vec2,
 };
 
 #[test]
-fn terminal_value_anfis_has_93_unsymmetrized_genes_and_strictly_monotonic_progress() {
-    let spec = AnfisSpec::terminal_value();
-    assert_eq!(spec.num_inputs(), 4);
-    assert_eq!(spec.rule_count(), 81);
-    assert_eq!(spec.free_consequent_count(), 81);
-    assert_eq!(spec.gene_count(), ValueAnfis::GENE_COUNT);
+fn dual_value_anfis_has_82_genes_neutral_space_prior_and_strictly_monotonic_progress() {
+    let race_spec = AnfisSpec::terminal_race();
+    let space_spec = AnfisSpec::terminal_space();
+    assert_eq!(race_spec.num_inputs(), 3);
+    assert_eq!(race_spec.rule_count(), 27);
+    assert_eq!(race_spec.gene_count(), 36);
+    assert_eq!(space_spec.num_inputs(), 4);
+    assert_eq!(space_spec.rule_count(), 36);
+    assert_eq!(space_spec.gene_count(), 46);
+    assert_eq!(ValueAnfis::GENE_COUNT, 82);
 
     let prior = ValueAnfis::default_prior_genes();
-    let val = ValueAnfis::from_genes(&prior).expect("valid prior genes");
-
-    // Verify no odd-symmetry zero lock at origin: non-zero consequent allowed even near neutral.
-    assert!((prior.len()) == 93);
+    assert_eq!(prior.len(), 82);
+    let val = ValueAnfis::from_genes(&prior).expect("valid 82-gene prior");
+    // Q3: V_space must initialize all 36 consequents strictly to 0.0 (zero human bias).
+    assert_eq!(val.space_anfis.evaluate(&[0.1, 0.2, 0.8, 0.9]), 0.0);
+    assert_eq!(val.space_anfis.evaluate(&[0.9, 0.7, 0.1, 0.2]), 0.0);
 
     // Progress must increase strictly on checkpoint crossing even if new CP is 18,358 diagonal away.
     let cps = vec![
@@ -58,10 +62,12 @@ fn terminal_value_anfis_has_93_unsymmetrized_genes_and_strictly_monotonic_progre
     let score_win = val.score_state(&sim_win, 0, true);
     assert!(score_win > TERMINAL_WIN_SCORE * 0.5, "expected win override, got {score_win}");
 
-    // Unknown Lap-1 mode disables 3-lap override so tactical score stays bounded.
+    // Unknown Lap-1 mode disables 3-lap override so tactical score stays bounded <= 45.
     let score_no_override = val.score_state(&sim_win, 0, false);
     assert!(score_no_override.abs() < 1000.0);
-    const { assert!(MAX_TERMINAL_VALUE <= 40.0) };
+    const { assert!(MAX_TERMINAL_RACE_VALUE == 20.0) };
+    const { assert!(MAX_TERMINAL_SPACE_VALUE == 25.0) };
+    const { assert!(MAX_TERMINAL_VALUE == 45.0) };
 }
 
 #[test]
@@ -76,8 +82,10 @@ fn value_features_are_finite_in_1v1_without_teammate_and_blind_lap1_prevents_fak
     opp.has_oriented = true;
 
     let sim = SimState::from_pods(single_cp_track, vec![me, opp], MatchConfig::default());
-    let feats = extract_value_features(&sim, 0);
-    assert!(feats.iter().all(|f| f.is_finite() && (-1.0..=1.0).contains(f)));
+    let race_f = extract_race_features(&sim, 0, 0, 0);
+    assert!(race_f.iter().all(|f| f.is_finite() && (-1.0..=1.0).contains(f)));
+    // 1v1 has no secondary pod -> V_space smoothly degrades to None (score 0.0).
+    assert!(extract_space_features(&sim, 0).is_none());
 
     let ctrl = VectorHeuristicController::new(VectorHeuristicParams::default());
     let mut planner = RheaPlanner::new(
@@ -156,10 +164,9 @@ fn rhea_handles_legend_200_thrust_shared_boost_and_headon_shield_lookahead() {
 }
 
 #[test]
-fn shield_lockout_horizon_accounting_and_mapwide_dual_enemy_x1_have_no_blind_spots() {
-    // 1. Step-0 Shield (4 turns locked inside H=5, final_cd=0) vs Step-4 Shield (1 turn locked,
-    // final_cd=3) must yield identical non-zero engine-lockout feature x3 < 0.
+fn shield_lockout_scale_six_and_vspace_dynamic_boundaries_work_cleanly() {
     let track = generate_training_tracks()[0].clone();
+    let total_cps = track.total_checkpoints();
     let p0 = PodState::new(0, 0, Vec2::new(4000.0, 4500.0), 1);
     let mut p1_early = PodState::new(1, 0, Vec2::new(2000.0, 4500.0), 1);
     p1_early.shield_cooldown = 0;
@@ -178,56 +185,83 @@ fn shield_lockout_horizon_accounting_and_mapwide_dual_enemy_x1_have_no_blind_spo
         vec![p0.clone(), p1_late, o0.clone(), o1.clone()],
         MatchConfig::legend_2v2(),
     );
-    let f_early = extract_value_features_with_lockout(&s_early, 0, 5, 4, 0);
-    let f_late = extract_value_features_with_lockout(&s_late, 0, 5, 1, 0);
+    // 4 total locked turns normalized by LOCK_TURN_NORM_SCALE = 6.0 -> net_lock_turns = -4/6.
+    let f_early = extract_race_features(&s_early, 0, 4, 0);
+    let f_late = extract_race_features(&s_late, 0, 1, 0);
+    assert!((f_early[2] + (4.0 / 6.0)).abs() < 1e-12);
+    assert!((f_early[2] - f_late[2]).abs() < 1e-12);
+
+    // Dynamic secondary pod (Q2.1): if pod 1 leads pod 0, V_space measures from pod 0.
+    let mut pod0_behind = PodState::new(0, 0, Vec2::new(0.0, 4500.0), 1);
+    pod0_behind.passed_checkpoints = 0;
+    let mut pod1_leading = PodState::new(1, 0, Vec2::new(5000.0, 4500.0), 1);
+    pod1_leading.passed_checkpoints = 2;
+    let sim_swapped_role = SimState::from_pods(
+        track.clone(),
+        vec![pod0_behind, pod1_leading.clone(), o0.clone(), o1.clone()],
+        MatchConfig::legend_2v2(),
+    );
+    let sf_swapped = extract_space_features(&sim_swapped_role, 0).expect("2v2 space features");
     assert!(
-        f_early[3] < -0.2 && (f_early[3] - f_late[3]).abs() < 1e-12,
-        "early={:?}, late={:?}",
-        f_early[3],
-        f_late[3]
+        sf_swapped[0] > 0.45,
+        "secondary pod=pod0 at x=0 must see large distance to enemies (~0.5+): {:?}",
+        sf_swapped
     );
 
-    // 2. x1 must vary smoothly at dist > 4,000 and respond to EITHER enemy pod moving.
-    let mut blocker_near = PodState::new(1, 0, Vec2::new(5000.0, 4500.0), 1); // 7000 from o0, 9000 from o1
-    blocker_near.passed_checkpoints = 0;
+    // Global 20,000 normalization across >4,000 distances + dual enemy sensitivity.
     let mut p0_ahead = p0.clone();
-    p0_ahead.passed_checkpoints = 1;
-    let mut o0_far = o0;
-    o0_far.pos = Vec2::new(12000.0, 4500.0);
-    let mut o1_far = o1;
-    o1_far.pos = Vec2::new(14000.0, 4500.0);
-
-    let sim_near = SimState::from_pods(
-        track.clone(),
-        vec![p0_ahead.clone(), blocker_near, o0_far.clone(), o1_far.clone()],
-        MatchConfig::legend_2v2(),
-    );
-    let blocker_far = PodState::new(1, 0, Vec2::new(0.0, 4500.0), 1); // 12000 from o0, 14000 from o1
-    let sim_far = SimState::from_pods(
-        track.clone(),
-        vec![p0_ahead.clone(), blocker_far, o0_far.clone(), o1_far],
-        MatchConfig::legend_2v2(),
-    );
-    let x1_near = extract_value_features(&sim_near, 0)[1];
-    let x1_far = extract_value_features(&sim_far, 0)[1];
-    assert!(
-        x1_near > x1_far + 0.05,
-        "expected map-wide x1 gradient >4000u: near={x1_near}, far={x1_far}"
-    );
-
-    // Moving the second enemy closer also increases x1 (dual-enemy awareness).
-    let mut o1_closer = o0_far.clone();
-    o1_closer.id = 1;
+    p0_ahead.passed_checkpoints = 2;
+    let blocker_near = PodState::new(1, 0, Vec2::new(5000.0, 4500.0), 1);
+    let blocker_far = PodState::new(1, 0, Vec2::new(0.0, 4500.0), 1);
+    let mut o1_closer = o1.clone();
     o1_closer.pos = Vec2::new(7000.0, 4500.0);
-    let sim_o1_closer = SimState::from_pods(
-        track,
-        vec![p0_ahead, PodState::new(1, 0, Vec2::new(5000.0, 4500.0), 1), o0_far, o1_closer],
-        MatchConfig::legend_2v2(),
-    );
-    let x1_o1_closer = extract_value_features(&sim_o1_closer, 0)[1];
+
+    let sf_near = extract_space_features(
+        &SimState::from_pods(
+            track.clone(),
+            vec![p0_ahead.clone(), blocker_near.clone(), o0.clone(), o1.clone()],
+            MatchConfig::legend_2v2(),
+        ),
+        0,
+    )
+    .unwrap();
+    let sf_far = extract_space_features(
+        &SimState::from_pods(
+            track.clone(),
+            vec![p0_ahead.clone(), blocker_far, o0.clone(), o1],
+            MatchConfig::legend_2v2(),
+        ),
+        0,
+    )
+    .unwrap();
+    assert!(sf_near[0] < sf_far[0] - 0.15, "no 4000 cutoff: near={sf_near:?}, far={sf_far:?}");
+
+    let sf_o1_closer = extract_space_features(
+        &SimState::from_pods(
+            track.clone(),
+            vec![p0_ahead.clone(), blocker_near.clone(), o0.clone(), o1_closer],
+            MatchConfig::legend_2v2(),
+        ),
+        0,
+    )
+    .unwrap();
+    assert!(sf_o1_closer[0] < sf_near[0], "must respond to second enemy: {sf_o1_closer:?}");
+
+    // Final-lap checkpoint guard (Q2.2): on final checkpoint leg, opp_cp2 clamps to opp_cp1.
+    let mut o0_final = o0;
+    o0_final.passed_checkpoints = total_cps - 1;
+    let sf_final = extract_space_features(
+        &SimState::from_pods(
+            track,
+            vec![p0_ahead, blocker_near, o0_final.clone(), o0_final],
+            MatchConfig::legend_2v2(),
+        ),
+        0,
+    )
+    .unwrap();
     assert!(
-        x1_o1_closer > x1_near,
-        "expected x1 to react to second enemy pod: o1_closer={x1_o1_closer}, base={x1_near}"
+        (sf_final[1] - sf_final[2]).abs() < 1e-12,
+        "final leg must clamp d_opp_cp2 == d_opp_cp1: {sf_final:?}"
     );
 }
 
@@ -261,10 +295,25 @@ fn legend_rhea_never_double_boosts_and_random_seeds_escape_zero_thrust_blocker_p
     o1.angle_deg = ang;
 
     let sim = SimState::from_pods(track, vec![p0, p1, o0, o1], MatchConfig::legend_2v2());
-    let val = ValueAnfis::from_genes(&ValueAnfis::default_prior_genes()).unwrap();
+
+    // Build an 82-gene chromosome where V_space favors smaller d_opp_pods (learned pursuit).
+    let mut genes = ValueAnfis::default_prior_genes();
+    let race_count = ValueAnfis::RACE_GENE_COUNT;
+    // Set space consequents [10..] to reward low d_opp_pods (i0=0 -> +15, i0=2 -> -15).
+    let cons_start = race_count + 10;
+    for i0 in 0..3 {
+        let bonus = match i0 {
+            0 => 1.0,  // normalized +25
+            1 => 0.75, // normalized +12.5
+            _ => 0.0,  // normalized -25
+        };
+        for j in 0..12 {
+            genes[cons_start + i0 * 12 + j] = bonus;
+        }
+    }
+    let val = ValueAnfis::from_genes(&genes).unwrap();
     let ctrl = VectorHeuristicController::new(VectorHeuristicParams::default());
 
-    // Even with a 0-thrust Blocker prior, random legal seeds escape 0-thrust and never double-BOOST.
     let mut planner = RheaPlanner::new(
         ctrl,
         ZeroThrustDummy,
@@ -283,7 +332,6 @@ fn legend_rhea_never_double_boosts_and_random_seeds_escape_zero_thrust_blocker_p
     assert_eq!(cmds.len(), 2);
     let boosts = cmds.iter().filter(|(_, c)| matches!(c.action, Action::Boost)).count();
     assert!(boosts <= 1, "Legend shared BOOST fired {boosts} times in one turn");
-    // Blocker (pod 1) should escape the 0-thrust prior via random exploration toward enemies/map.
     let blocker_cmd = cmds.iter().find(|(idx, _)| *idx == 1).unwrap().1;
     assert_ne!(
         blocker_cmd.action,

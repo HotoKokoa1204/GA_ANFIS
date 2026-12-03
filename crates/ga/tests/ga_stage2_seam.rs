@@ -780,8 +780,8 @@ fn cli_supports_cmaes_dynamic_tracks_and_hof_flags() {
 }
 
 #[test]
-fn bilevel_value_anfis_evolves_93_genes_and_saves_json() {
-    let tracks: Vec<Track> = generate_training_tracks().into_iter().take(1).collect();
+fn bilevel_value_anfis_evolves_82_genes_with_crn_rotation_and_saves_json() {
+    let val_tracks: Vec<Track> = generate_training_tracks().into_iter().take(1).collect();
     let racer_genes = ga::racer_fuzzy_prior_genes();
     let blocker_genes = ga::blocker_fuzzy_prior_genes();
     let cfg = ga::BilevelConfig {
@@ -790,12 +790,15 @@ fn bilevel_value_anfis_evolves_93_genes_and_saves_json() {
         max_turns_per_match: 20,
         match_config: sim::MatchConfig::legend_2v2(),
         optimizer: ga::OptimizerKind::CmaEs,
-        max_evaluations: 8,
+        max_evaluations: 24,
         seed: 7,
+        dynamic_tracks: true,
+        crn_rotate_every: 1,
+        dynamic_batch_size: 1,
     };
     let mut progress_calls = 0usize;
     let res = ga::evolve_bilevel_value_anfis_with_progress(
-        tracks,
+        val_tracks,
         &racer_genes,
         &blocker_genes,
         VectorHeuristicParams::default(),
@@ -808,9 +811,10 @@ fn bilevel_value_anfis_evolves_93_genes_and_saves_json() {
     .expect("bilevel evolution succeeds");
 
     assert_eq!(res.best_genes.len(), rhea::ValueAnfis::GENE_COUNT);
+    assert_eq!(rhea::ValueAnfis::GENE_COUNT, 82);
     assert!(res.best_fitness.is_finite());
-    assert!(res.total_evaluations >= 1 && res.total_evaluations <= 8);
-    assert!(progress_calls >= 1);
+    assert!(res.total_evaluations >= 1 && res.total_evaluations <= 24);
+    assert!(progress_calls >= 2);
     assert!(rhea::ValueAnfis::from_genes(&res.best_genes).is_ok());
 
     let mut out_path = std::env::temp_dir();

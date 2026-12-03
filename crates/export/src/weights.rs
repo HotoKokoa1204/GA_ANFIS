@@ -57,7 +57,7 @@ impl From<AnfisError> for ExportError {
 }
 
 /// Validated GA-ANFIS Racer (`110` genes), optional Blocker (`81` genes), and optional
-/// 4D RHEA terminal `ValueAnfis` (`93` genes) chromosomes.
+/// dual RHEA terminal `ValueAnfis` (`82` genes) chromosomes.
 #[derive(Debug, Clone, PartialEq)]
 pub struct TrainedWeights {
     pub racer_genes: Vec<f64>,
@@ -77,7 +77,7 @@ impl TrainedWeights {
         Ok(weights)
     }
 
-    /// Attaches and validates 93-gene 4D terminal [`ValueAnfis`] weights for Stage B RHEA bundling.
+    /// Attaches and validates 82-gene dual terminal [`ValueAnfis`] weights for Stage B RHEA bundling.
     pub fn with_value_genes(mut self, value_genes: Vec<f64>) -> Result<Self, ExportError> {
         let _ = ValueAnfis::from_genes(&value_genes)?;
         self.value_genes = Some(value_genes);

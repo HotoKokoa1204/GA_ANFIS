@@ -12,8 +12,14 @@ pub const MAX_STEERING_CONSEQUENT_DEG: f64 = 36.0;
 /// Maximum thrust consequent value (`[0, 100]`).
 pub const MAX_THRUST: f64 = 100.0;
 
-/// Maximum magnitude of the RHEA terminal tactical value ANFIS (`[-40, +40]`).
-pub const MAX_TERMINAL_VALUE: f64 = 40.0;
+/// Maximum magnitude of the RHEA terminal race value ANFIS (`[-20, +20]`).
+pub const MAX_TERMINAL_RACE_VALUE: f64 = 20.0;
+
+/// Maximum magnitude of the RHEA terminal space value ANFIS (`[-25, +25]`).
+pub const MAX_TERMINAL_SPACE_VALUE: f64 = 25.0;
+
+/// Combined maximum magnitude of `V_race + V_space` (`[-45, +45]`), strictly below 100-pt CP progress.
+pub const MAX_TERMINAL_VALUE: f64 = MAX_TERMINAL_RACE_VALUE + MAX_TERMINAL_SPACE_VALUE;
 
 /// Symmetry parameter-tying mode for zero-order Sugeno rule consequents.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -152,20 +158,37 @@ impl AnfisSpec {
         }
     }
 
-    /// RHEA Terminal Value ANFIS (`d = 4`, `3x3x3x3 = 81` rules, unsymmetrized signed inputs
-    /// with `81` independent consequents in `[-40, +40]`, `93` genes).
-    pub const fn terminal_value() -> Self {
+    /// RHEA Terminal Race Value ANFIS (`d = 3`, `3x3x3 = 27` rules, 3 signed inputs,
+    /// `27` independent consequents in `[-20, +20]`, `36` genes).
+    pub const fn terminal_race() -> Self {
         Self {
-            num_inputs: 4,
+            num_inputs: 3,
             axes: [
                 MfKind::GeneralSigned3,
                 MfKind::GeneralSigned3,
                 MfKind::GeneralSigned3,
-                MfKind::GeneralSigned3,
+                MfKind::NonNegative2,
             ],
             symmetry: Symmetry::None,
-            consequent_min: -MAX_TERMINAL_VALUE,
-            consequent_max: MAX_TERMINAL_VALUE,
+            consequent_min: -MAX_TERMINAL_RACE_VALUE,
+            consequent_max: MAX_TERMINAL_RACE_VALUE,
+        }
+    }
+
+    /// RHEA Terminal Space Value ANFIS (`d = 4`, `3x3x2x2 = 36` rules, 4 non-negative distance
+    /// inputs in `[0, 1]`, `36` independent consequents in `[-25, +25]`, `46` genes).
+    pub const fn terminal_space() -> Self {
+        Self {
+            num_inputs: 4,
+            axes: [
+                MfKind::NonNegative3,
+                MfKind::NonNegative3,
+                MfKind::NonNegative2,
+                MfKind::NonNegative2,
+            ],
+            symmetry: Symmetry::None,
+            consequent_min: -MAX_TERMINAL_SPACE_VALUE,
+            consequent_max: MAX_TERMINAL_SPACE_VALUE,
         }
     }
 

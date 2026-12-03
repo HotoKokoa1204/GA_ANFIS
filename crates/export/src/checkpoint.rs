@@ -12,13 +12,13 @@ pub fn load_checkpoint_json(path: impl AsRef<Path>) -> Result<TrainedWeights, Ex
     parse_checkpoint_json(&text)
 }
 
-/// Loads a Stage B `ValueAnfis` checkpoint JSON file (`rhea-value-anfis`) and validates its 93 genes.
+/// Loads a Stage B `ValueAnfis` checkpoint JSON file (`rhea-value-anfis`) and validates its 82 genes.
 pub fn load_value_checkpoint_json(path: impl AsRef<Path>) -> Result<Vec<f64>, ExportError> {
     let text = fs::read_to_string(path)?;
     parse_value_checkpoint_json(&text)
 }
 
-/// Parses a Stage B `ValueAnfis` checkpoint JSON string and validates its 93 finite genes.
+/// Parses a Stage B `ValueAnfis` checkpoint JSON string and validates its 82 finite genes.
 pub fn parse_value_checkpoint_json(input: &str) -> Result<Vec<f64>, ExportError> {
     let mut parser = JsonParser::new(input);
     let genes = parser.parse_value_checkpoint()?;

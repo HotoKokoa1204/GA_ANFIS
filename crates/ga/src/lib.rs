@@ -11,8 +11,9 @@ pub mod stage2;
 pub mod training;
 
 pub use bilevel::{
-    evaluate_rhea_2v2_match, evolve_bilevel_value_anfis_with_progress, save_value_genes_json,
-    BilevelConfig, BilevelResult, BilevelValueEvaluator,
+    evaluate_rhea_2v2_match, evaluate_rhea_vs_progress_baseline_2v2_match,
+    evolve_bilevel_value_anfis_with_progress, save_value_genes_json, BilevelConfig, BilevelResult,
+    BilevelValueEvaluator,
 };
 
 pub use checkpoint::{CheckpointError, WeightCheckpoint};

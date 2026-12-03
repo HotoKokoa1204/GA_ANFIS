@@ -625,7 +625,6 @@ where
             &sim,
             my_team,
             allow_lap_override,
-            opp_actions.len(),
             my_locked_steps,
             opp_locked_steps,
         )

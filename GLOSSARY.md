@@ -45,7 +45,7 @@ Online trajectory planning that optimizes a finite-horizon action sequence each 
 _Avoid_: Tree search, MPC planner, rollout loop
 
 **Terminal Value**:
-The scalar heuristic evaluation of a simulated **Horizon**-end state combining monotonic **Race Progress** lead with tactical positioning and resource state.
+The scalar heuristic evaluation of a simulated **Horizon**-end state combining monotonic **Race Progress** lead with racing resource balance and arena spatial positioning relative to enemy **Pods** and upcoming **Checkpoints**.
 _Avoid_: Reward, utility, Q-value
 
 **Hall of Fame**:

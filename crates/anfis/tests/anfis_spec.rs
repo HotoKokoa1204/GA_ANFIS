@@ -330,6 +330,8 @@ fn chromosome_gene_round_trip_and_post_mutation_repair_work_across_all_architect
         AnfisSpec::racer_thrust(),
         AnfisSpec::blocker_steering(),
         AnfisSpec::blocker_thrust(),
+        AnfisSpec::terminal_race(),
+        AnfisSpec::terminal_space(),
     ];
 
     for spec in specs {

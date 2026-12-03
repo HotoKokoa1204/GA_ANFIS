@@ -5,10 +5,11 @@ use std::process;
 use std::time::Instant;
 
 use ga::{
-    run_training_suite_to_dir, GaConfig, ModelSelection, MutationKind, OptimizerKind,
-    Stage1Config, Stage2Config, StageProgress, TrainingConfig, WeightCheckpoint, DEFAULT_SEEDS,
+    evolve_bilevel_value_anfis_with_progress, run_training_suite_to_dir, save_value_genes_json,
+    BilevelConfig, GaConfig, ModelSelection, MutationKind, OptimizerKind, Stage1Config,
+    Stage2Config, StageProgress, TrainingConfig, WeightCheckpoint, DEFAULT_SEEDS,
 };
-use sim::{generate_augmented_training_tracks, generate_training_tracks};
+use sim::{generate_augmented_training_tracks, generate_training_tracks, MatchConfig};
 
 struct CliOptions {
     optimizer: OptimizerKind,
@@ -30,6 +31,10 @@ struct CliOptions {
     dynamic_tracks: bool,
     rotate_every: usize,
     hof: bool,
+    bilevel: bool,
+    bilevel_rollouts: usize,
+    bilevel_evals: usize,
+    legend: bool,
     eta_start: f64,
     eta_end: f64,
     stagnation: usize,
@@ -60,6 +65,10 @@ impl Default for CliOptions {
             dynamic_tracks: false,
             rotate_every: 5,
             hof: false,
+            bilevel: false,
+            bilevel_rollouts: 40,
+            bilevel_evals: 240,
+            legend: false,
             eta_start: 10.0,
             eta_end: 100.0,
             stagnation: 25,
@@ -96,6 +105,10 @@ fn print_usage() {
          \t--dynamic-tracks   Use CRN dynamic track mini-batches rotated every --rotate-every gens\n\
          \t--rotate-every <N> CRN track rotation period in generations (default: 5)\n\
          \t--hof              Enable sliding-window Hall-of-Fame opponents in Stage 2\n\
+         \t--bilevel          Run Stage B bi-level RHEA + ValueAnfis evolution after Stage 2\n\
+         \t--bilevel-rollouts <N> Proxy RHEA rollouts per turn during bi-level training (default: 40)\n\
+         \t--bilevel-evals <N>    Max evaluations for bi-level ValueAnfis evolution (default: 240)\n\
+         \t--legend           Use Gold/Legend 2v2 rules (max_thrust=200, shared team Boost)\n\
          \t--eta-start <F>    Initial polynomial mutation eta for annealing (default: 10.0)\n\
          \t--eta-end <F>      Final polynomial mutation eta for annealing (default: 100.0)\n\
          \t--stagnation <N>   Generations before in-place stagnation recovery (0=off, default: 25)\n\
@@ -219,6 +232,18 @@ where
             "--hof" => {
                 opts.hof = true;
             }
+            "--bilevel" => {
+                opts.bilevel = true;
+            }
+            "--bilevel-rollouts" => {
+                opts.bilevel_rollouts = parse_usize_arg("--bilevel-rollouts", iter.next())?;
+            }
+            "--bilevel-evals" => {
+                opts.bilevel_evals = parse_usize_arg("--bilevel-evals", iter.next())?;
+            }
+            "--legend" => {
+                opts.legend = true;
+            }
             "--eta-start" => opts.eta_start = parse_f64_arg("--eta-start", iter.next())?,
             "--eta-end" => opts.eta_end = parse_f64_arg("--eta-end", iter.next())?,
             "--stagnation" => opts.stagnation = parse_usize_arg("--stagnation", iter.next())?,
@@ -257,6 +282,9 @@ where
     }
     if opts.max_evals == Some(0) {
         return Err("--max-evals must be at least 1".to_string());
+    }
+    if opts.bilevel_rollouts == 0 || opts.bilevel_evals == 0 {
+        return Err("--bilevel-rollouts and --bilevel-evals must be >= 1".to_string());
     }
     Ok(opts)
 }
@@ -312,6 +340,11 @@ fn run_cli() -> Result<(), String> {
         eta_start: opts.eta_start,
         eta_end: opts.eta_end,
     };
+    let match_config = if opts.legend {
+        MatchConfig::legend_2v2()
+    } else {
+        MatchConfig::default()
+    };
     let config = TrainingConfig {
         optimizer: opts.optimizer,
         max_evaluations: opts.max_evals,
@@ -332,10 +365,12 @@ fn run_cli() -> Result<(), String> {
         stage1: Stage1Config {
             max_turns_per_track: opts.max_turns,
             blind_lap1: opts.blind_lap1,
+            match_config,
             ..Stage1Config::default()
         },
         stage2: Stage2Config {
             max_turns_per_match: opts.max_turns,
+            match_config,
             ..Stage2Config::default()
         },
         seeds: opts.seeds,
@@ -358,7 +393,7 @@ fn run_cli() -> Result<(), String> {
     let tracks = &all_tracks[..track_count];
 
     println!(
-        "Running equal-budget {:?} training: tracks={}, seeds={:?}, s1=({}x{}), s2=({}x{}), hairpins={}, blind_lap1={}, dyn={}, rot={}, hof={}, prior={}, eta=({}->{}), stag={}, out={}",
+        "Running equal-budget {:?} training: tracks={}, seeds={:?}, s1=({}x{}), s2=({}x{}), hairpins={}, blind_lap1={}, dyn={}, rot={}, hof={}, prior={}, bilevel={}, legend={}, eta=({}->{}), stag={}, out={}",
         config.optimizer,
         tracks.len(),
         config.seeds,
@@ -372,6 +407,8 @@ fn run_cli() -> Result<(), String> {
         opts.rotate_every,
         opts.hof,
         opts.fuzzy_prior,
+        opts.bilevel,
+        opts.legend,
         opts.eta_start,
         opts.eta_end,
         opts.stagnation,
@@ -436,6 +473,61 @@ fn run_cli() -> Result<(), String> {
             "[ga-mlp   seed={}] stage1_fit={:.4} ({} evals), stage2_fit={:.4} ({} evals)",
             r.seed, r.stage1_fitness, r.stage1_evaluations, r.stage2_fitness, r.stage2_evaluations
         );
+    }
+
+    if opts.bilevel {
+        if let Some(best) = bundle.best_anfis() {
+            let blocker = best.checkpoint.blocker_genes.as_deref().ok_or_else(|| {
+                "bi-level training requires Stage 2 blocker_genes on best ANFIS checkpoint"
+                    .to_string()
+            })?;
+            let bi_tracks = &tracks[..tracks.len().min(6)];
+            let bi_cfg = BilevelConfig {
+                rollout_budget: opts.bilevel_rollouts,
+                max_turns_per_match: opts.max_turns.min(400),
+                match_config,
+                optimizer: opts.optimizer,
+                max_evaluations: opts.bilevel_evals,
+                seed: best.seed,
+                ..BilevelConfig::default()
+            };
+            let bi_res = evolve_bilevel_value_anfis_with_progress(
+                bi_tracks.to_vec(),
+                &best.checkpoint.racer_genes,
+                blocker,
+                bundle.tuned_vector_params,
+                bi_cfg,
+                config.stage2.clone(),
+                |stats, total| {
+                    println!(
+                        "[bilevel  seed={}] gen {}/{} best={:.2} avg={:.2} evals={}",
+                        best.seed,
+                        stats.generation,
+                        total,
+                        stats.best_fitness,
+                        stats.mean_fitness,
+                        stats.evaluations
+                    );
+                },
+            )
+            .map_err(|e| format!("bi-level evolution failed: {e}"))?;
+            let val_path = opts.out_dir.join("ga-anfis").join("value_best.json");
+            save_value_genes_json(
+                &bi_res.best_genes,
+                best.seed,
+                bi_res.total_evaluations,
+                bi_res.best_fitness,
+                &val_path,
+            )
+            .map_err(|e| format!("failed to save ValueAnfis checkpoint: {e}"))?;
+            println!(
+                "[bilevel  seed={}] value_fit={:.4} ({} evals) -> {}",
+                best.seed,
+                bi_res.best_fitness,
+                bi_res.total_evaluations,
+                val_path.display()
+            );
+        }
     }
     println!("Saved checkpoints to {}", opts.out_dir.display());
     Ok(())

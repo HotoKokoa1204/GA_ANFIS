@@ -86,12 +86,28 @@ impl PodState {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MatchConfig {
     pub timeout_turns: usize,
+    pub max_thrust: i32,
+    pub shared_team_boost: bool,
 }
 
 impl Default for MatchConfig {
     fn default() -> Self {
         Self {
             timeout_turns: TIMEOUT_TURNS,
+            max_thrust: MAX_THRUST,
+            shared_team_boost: false,
+        }
+    }
+}
+
+impl MatchConfig {
+    /// Returns the official CodinGame Gold / Legend 2v2 configuration (`max_thrust = 200`,
+    /// single shared `Boost` per team).
+    pub const fn legend_2v2() -> Self {
+        Self {
+            timeout_turns: TIMEOUT_TURNS,
+            max_thrust: 200,
+            shared_team_boost: true,
         }
     }
 }
@@ -224,6 +240,16 @@ impl SimState {
         &self.track
     }
 
+    pub fn set_turn(&mut self, turn: usize) {
+        self.turn = turn;
+    }
+
+    pub fn cap_pod_passed_checkpoints(&mut self, pod_idx: usize, max_passed: usize) {
+        if let Some(pod) = self.pods.get_mut(pod_idx) {
+            pod.passed_checkpoints = pod.passed_checkpoints.min(max_passed);
+        }
+    }
+
     pub fn turn(&self) -> usize {
         self.turn
     }
@@ -253,8 +279,20 @@ impl SimState {
             };
         }
 
+        let mut team_used_boost = [false; 4];
         for (pod, cmd) in self.pods.iter_mut().zip(commands.iter()) {
-            Self::rotate_and_thrust(pod, cmd);
+            let had_boost = pod.boost_used;
+            Self::rotate_and_thrust_with_max(pod, cmd, self.config.max_thrust);
+            if self.config.shared_team_boost && !had_boost && pod.boost_used && pod.team < team_used_boost.len() {
+                team_used_boost[pod.team] = true;
+            }
+        }
+        if self.config.shared_team_boost {
+            for pod in &mut self.pods {
+                if pod.team < team_used_boost.len() && team_used_boost[pod.team] {
+                    pod.boost_used = true;
+                }
+            }
         }
 
         let mut events = TurnEvents::default();
@@ -280,6 +318,10 @@ impl SimState {
     }
 
     pub fn rotate_and_thrust(pod: &mut PodState, cmd: &PodCommand) {
+        Self::rotate_and_thrust_with_max(pod, cmd, MAX_THRUST);
+    }
+
+    pub fn rotate_and_thrust_with_max(pod: &mut PodState, cmd: &PodCommand, max_thrust: i32) {
         let target = Vec2::new(cmd.target_x as f64, cmd.target_y as f64);
         let delta = target - pod.pos;
         if delta.norm_sq() > 0.0 {
@@ -294,18 +336,19 @@ impl SimState {
         pod.has_oriented = true;
 
         pod.shield_active = false;
+        let max_t = max_thrust.max(0);
         let thrust = if pod.shield_cooldown > 0 {
             pod.shield_cooldown -= 1;
             0.0
         } else {
             match cmd.action {
-                Action::Thrust(t) => t.clamp(0, MAX_THRUST) as f64,
+                Action::Thrust(t) => t.clamp(0, max_t) as f64,
                 Action::Boost => {
                     if !pod.boost_used {
                         pod.boost_used = true;
                         BOOST_THRUST
                     } else {
-                        MAX_THRUST as f64
+                        max_t as f64
                     }
                 }
                 Action::Shield => {

@@ -1,6 +1,8 @@
 use std::fs;
 use std::path::Path;
 
+use rhea::ValueAnfis;
+
 use crate::weights::{ExportError, TrainedWeights};
 
 /// Loads a `WeightCheckpoint` JSON file (compatible with `ga::WeightCheckpoint`) and validates
@@ -8,6 +10,26 @@ use crate::weights::{ExportError, TrainedWeights};
 pub fn load_checkpoint_json(path: impl AsRef<Path>) -> Result<TrainedWeights, ExportError> {
     let text = fs::read_to_string(path)?;
     parse_checkpoint_json(&text)
+}
+
+/// Loads a Stage B `ValueAnfis` checkpoint JSON file (`rhea-value-anfis`) and validates its 93 genes.
+pub fn load_value_checkpoint_json(path: impl AsRef<Path>) -> Result<Vec<f64>, ExportError> {
+    let text = fs::read_to_string(path)?;
+    parse_value_checkpoint_json(&text)
+}
+
+/// Parses a Stage B `ValueAnfis` checkpoint JSON string and validates its 93 finite genes.
+pub fn parse_value_checkpoint_json(input: &str) -> Result<Vec<f64>, ExportError> {
+    let mut parser = JsonParser::new(input);
+    let genes = parser.parse_value_checkpoint()?;
+    parser.skip_ws();
+    if !parser.is_eof() {
+        return Err(ExportError::InvalidCheckpoint(
+            "unexpected trailing tokens after JSON object".to_string(),
+        ));
+    }
+    let _ = ValueAnfis::from_genes(&genes)?;
+    Ok(genes)
 }
 
 /// Parses a `WeightCheckpoint` JSON string in pure `std` and validates its GA-ANFIS gene slices.
@@ -281,5 +303,58 @@ impl<'a> JsonParser<'a> {
             })?,
             blocker_genes: blocker_genes.unwrap_or(None),
         })
+    }
+
+    fn parse_value_checkpoint(&mut self) -> Result<Vec<f64>, ExportError> {
+        self.expect_byte(b'{')?;
+        let mut model = None;
+        let mut value_genes = None;
+        self.skip_ws();
+        if self.peek() != Some(b'}') {
+            loop {
+                let key = self.parse_string()?;
+                self.expect_byte(b':')?;
+                match key.as_str() {
+                    "model" => model = Some(self.parse_string()?),
+                    "seed" | "evaluations" => {
+                        let _ = self.parse_u64()?;
+                    }
+                    "fitness" => {
+                        let _ = self.parse_f64()?;
+                    }
+                    "value_genes" => value_genes = Some(self.parse_f64_array()?),
+                    other => {
+                        return Err(ExportError::InvalidCheckpoint(format!(
+                            "unknown value checkpoint field '{other}'"
+                        )))
+                    }
+                }
+                self.skip_ws();
+                match self.peek() {
+                    Some(b',') => self.pos += 1,
+                    Some(b'}') => {
+                        self.pos += 1;
+                        break;
+                    }
+                    _ => {
+                        return Err(ExportError::InvalidCheckpoint(format!(
+                            "expected ',' or '}}' at byte {}",
+                            self.pos
+                        )))
+                    }
+                }
+            }
+        } else {
+            self.pos += 1;
+        }
+        let model =
+            model.ok_or_else(|| ExportError::InvalidCheckpoint("missing 'model'".to_string()))?;
+        if model != "rhea-value-anfis" {
+            return Err(ExportError::InvalidCheckpoint(format!(
+                "expected 'rhea-value-anfis' checkpoint model, got '{model}'"
+            )));
+        }
+        value_genes
+            .ok_or_else(|| ExportError::InvalidCheckpoint("missing 'value_genes'".to_string()))
     }
 }

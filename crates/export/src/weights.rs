@@ -2,6 +2,7 @@ use core::fmt;
 
 use anfis::AnfisError;
 use controller::{AnfisController, RoleAnfis};
+use rhea::ValueAnfis;
 
 /// Maximum single-file source character count permitted by CodinGame (`< 100,000`).
 pub const MAX_CODINGAME_SOURCE_CHARS: usize = 100_000;
@@ -55,11 +56,13 @@ impl From<AnfisError> for ExportError {
     }
 }
 
-/// Validated GA-ANFIS Racer (`110` genes) and optional Blocker (`81` genes) chromosome pair.
+/// Validated GA-ANFIS Racer (`110` genes), optional Blocker (`81` genes), and optional
+/// 4D RHEA terminal `ValueAnfis` (`93` genes) chromosomes.
 #[derive(Debug, Clone, PartialEq)]
 pub struct TrainedWeights {
     pub racer_genes: Vec<f64>,
     pub blocker_genes: Option<Vec<f64>>,
+    pub value_genes: Option<Vec<f64>>,
 }
 
 impl TrainedWeights {
@@ -68,15 +71,34 @@ impl TrainedWeights {
         let weights = Self {
             racer_genes,
             blocker_genes,
+            value_genes: None,
         };
         weights.validate()?;
         Ok(weights)
     }
 
-    /// Validates weights by constructing the workspace [`AnfisController`].
+    /// Attaches and validates 93-gene 4D terminal [`ValueAnfis`] weights for Stage B RHEA bundling.
+    pub fn with_value_genes(mut self, value_genes: Vec<f64>) -> Result<Self, ExportError> {
+        let _ = ValueAnfis::from_genes(&value_genes)?;
+        self.value_genes = Some(value_genes);
+        Ok(self)
+    }
+
+    /// Validates weights by constructing the workspace [`AnfisController`] and optional [`ValueAnfis`].
     pub fn validate(&self) -> Result<(), ExportError> {
         let _ = self.to_controller()?;
+        if let Some(vg) = &self.value_genes {
+            let _ = ValueAnfis::from_genes(vg)?;
+        }
         Ok(())
+    }
+
+    /// Returns the configured [`ValueAnfis`] or the built-in progress-anchored prior if omitted.
+    pub fn to_value_anfis(&self) -> Result<ValueAnfis, ExportError> {
+        match &self.value_genes {
+            Some(vg) => Ok(ValueAnfis::from_genes(vg)?),
+            None => Ok(ValueAnfis::from_genes(&ValueAnfis::default_prior_genes())?),
+        }
     }
 
     /// Instantiates the workspace [`AnfisController`] from these weights.

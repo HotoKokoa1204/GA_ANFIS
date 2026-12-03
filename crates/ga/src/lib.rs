@@ -1,5 +1,6 @@
 //! Multi-core parallel real-coded GA trainer for Stage 1 Racer and Stage 2 Blocker evolution.
 
+pub mod bilevel;
 pub mod checkpoint;
 pub mod cmaes;
 pub mod engine;
@@ -8,6 +9,11 @@ pub mod prior;
 pub mod stage1;
 pub mod stage2;
 pub mod training;
+
+pub use bilevel::{
+    evaluate_rhea_2v2_match, evolve_bilevel_value_anfis_with_progress, save_value_genes_json,
+    BilevelConfig, BilevelResult, BilevelValueEvaluator,
+};
 
 pub use checkpoint::{CheckpointError, WeightCheckpoint};
 pub use cmaes::{CmaEsConfig, CmaEsEngine, OptimizerKind};

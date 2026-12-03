@@ -7,3 +7,4 @@ edition.workspace = true
 sim = { path = "../sim" }
 anfis = { path = "../anfis" }
 controller = { path = "../controller" }
+rhea = { path = "../rhea" }

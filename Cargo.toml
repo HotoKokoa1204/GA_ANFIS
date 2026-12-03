@@ -6,6 +6,7 @@ members = [
     "crates/controller",
     "crates/baselines",
     "crates/ga",
+    "crates/rhea",
     "crates/experiments",
     "crates/export",
 ]

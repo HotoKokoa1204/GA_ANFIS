@@ -778,3 +778,99 @@ fn cli_supports_cmaes_dynamic_tracks_and_hof_flags() {
 
     let _ = std::fs::remove_dir_all(&out_dir);
 }
+
+#[test]
+fn bilevel_value_anfis_evolves_93_genes_and_saves_json() {
+    let tracks: Vec<Track> = generate_training_tracks().into_iter().take(1).collect();
+    let racer_genes = ga::racer_fuzzy_prior_genes();
+    let blocker_genes = ga::blocker_fuzzy_prior_genes();
+    let cfg = ga::BilevelConfig {
+        horizon: 5,
+        rollout_budget: 8,
+        max_turns_per_match: 20,
+        match_config: sim::MatchConfig::legend_2v2(),
+        optimizer: ga::OptimizerKind::CmaEs,
+        max_evaluations: 8,
+        seed: 7,
+    };
+    let mut progress_calls = 0usize;
+    let res = ga::evolve_bilevel_value_anfis_with_progress(
+        tracks,
+        &racer_genes,
+        &blocker_genes,
+        VectorHeuristicParams::default(),
+        cfg,
+        Stage2Config::default(),
+        |_, _| {
+            progress_calls += 1;
+        },
+    )
+    .expect("bilevel evolution succeeds");
+
+    assert_eq!(res.best_genes.len(), rhea::ValueAnfis::GENE_COUNT);
+    assert!(res.best_fitness.is_finite());
+    assert!(res.total_evaluations >= 1 && res.total_evaluations <= 8);
+    assert!(progress_calls >= 1);
+    assert!(rhea::ValueAnfis::from_genes(&res.best_genes).is_ok());
+
+    let mut out_path = std::env::temp_dir();
+    out_path.push(format!("ga_bilevel_value_{}.json", std::process::id()));
+    ga::save_value_genes_json(
+        &res.best_genes,
+        7,
+        res.total_evaluations,
+        res.best_fitness,
+        &out_path,
+    )
+    .expect("save value_best.json");
+    let raw = std::fs::read_to_string(&out_path).expect("read value json");
+    assert!(raw.contains("\"model\": \"rhea-value-anfis\""));
+    assert!(raw.contains("\"value_genes\""));
+    let _ = std::fs::remove_file(&out_path);
+}
+
+#[test]
+fn cli_supports_bilevel_and_legend_flags() {
+    let mut out_dir = std::env::temp_dir();
+    out_dir.push(format!("ga_bilevel_cli_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&out_dir);
+
+    let bin = env!("CARGO_BIN_EXE_ga");
+    let output = std::process::Command::new(bin)
+        .args([
+            "--optimizer",
+            "cmaes",
+            "--max-evals",
+            "4",
+            "--model",
+            "anfis",
+            "--tracks",
+            "1",
+            "--seeds",
+            "1",
+            "--max-turns",
+            "15",
+            "--bilevel",
+            "--bilevel-rollouts",
+            "6",
+            "--bilevel-evals",
+            "6",
+            "--legend",
+            "--out-dir",
+        ])
+        .arg(&out_dir)
+        .output()
+        .expect("run ga with --bilevel --legend");
+    assert!(
+        output.status.success(),
+        "cli failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("bilevel=true"));
+    assert!(stdout.contains("legend=true"));
+    let val_path = out_dir.join("ga-anfis/value_best.json");
+    assert!(val_path.exists(), "expected {}", val_path.display());
+
+    let _ = std::fs::remove_dir_all(&out_dir);
+}

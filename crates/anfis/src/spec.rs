@@ -12,6 +12,9 @@ pub const MAX_STEERING_CONSEQUENT_DEG: f64 = 36.0;
 /// Maximum thrust consequent value (`[0, 100]`).
 pub const MAX_THRUST: f64 = 100.0;
 
+/// Maximum magnitude of the RHEA terminal tactical value ANFIS (`[-40, +40]`).
+pub const MAX_TERMINAL_VALUE: f64 = 40.0;
+
 /// Symmetry parameter-tying mode for zero-order Sugeno rule consequents.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Symmetry {
@@ -146,6 +149,23 @@ impl AnfisSpec {
             symmetry: Symmetry::None,
             consequent_min: 0.0,
             consequent_max: MAX_THRUST,
+        }
+    }
+
+    /// RHEA Terminal Value ANFIS (`d = 4`, `3x3x3x3 = 81` rules, unsymmetrized signed inputs
+    /// with `81` independent consequents in `[-40, +40]`, `93` genes).
+    pub const fn terminal_value() -> Self {
+        Self {
+            num_inputs: 4,
+            axes: [
+                MfKind::GeneralSigned3,
+                MfKind::GeneralSigned3,
+                MfKind::GeneralSigned3,
+                MfKind::GeneralSigned3,
+            ],
+            symmetry: Symmetry::None,
+            consequent_min: -MAX_TERMINAL_VALUE,
+            consequent_max: MAX_TERMINAL_VALUE,
         }
     }
 

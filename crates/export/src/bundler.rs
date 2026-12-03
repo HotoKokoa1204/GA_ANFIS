@@ -23,8 +23,12 @@ const CTRL_ROLE: &str = include_str!("../../controller/src/role.rs");
 const CTRL_TEAM: &str = include_str!("../../controller/src/team.rs");
 const CTRL_TRIGGERS: &str = include_str!("../../controller/src/triggers.rs");
 
+const RHEA_LIB: &str = include_str!("../../rhea/src/lib.rs");
+const RHEA_VALUE: &str = include_str!("../../rhea/src/value.rs");
+const RHEA_PLANNER: &str = include_str!("../../rhea/src/planner.rs");
+
 /// Options controlling optional behavior in the bundled single-file CodinGame submission.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BundleOptions {
     /// Whether `BOOST` commands may be emitted when running in 1v1 mode (Wood 1 / Bronze / Silver).
     /// Disabled by default (`false`) so the same submission runs safely in Wood 3 and Wood 2
@@ -34,6 +38,22 @@ pub struct BundleOptions {
     /// Disabled by default (`false`) so the same submission runs safely in Wood 3 through Bronze
     /// where `SHIELD` is not yet unlocked; Gold/Legend 2v2 always enables `SHIELD`.
     pub allow_1v1_shield: bool,
+    /// Enables Stage B online 5-step RHEA planner with 4D `ValueAnfis` and Legend (`max_thrust = 200`,
+    /// shared team `BOOST`) physics in 2v2 mode.
+    pub use_rhea: bool,
+    /// Wall-clock anytime budget per turn in milliseconds when `use_rhea` is enabled (default `50`).
+    pub rhea_budget_ms: u64,
+}
+
+impl Default for BundleOptions {
+    fn default() -> Self {
+        Self {
+            allow_1v1_boost: false,
+            allow_1v1_shield: false,
+            use_rhea: false,
+            rhea_budget_ms: 50,
+        }
+    }
 }
 
 /// Bundles pure-`std` `sim`, `anfis`, `controller`, baked weights, and a CodinGame `stdin`/`stdout`
@@ -54,7 +74,7 @@ pub fn bundle_submission_with_options(
     let anfis_mod = stitch_anfis()?;
     let controller_mod = stitch_controller()?;
 
-    let mut out = String::with_capacity(85_000);
+    let mut out = String::with_capacity(if options.use_rhea { 98_000 } else { 75_000 });
     out.push_str("#![allow(dead_code)]\n");
     out.push_str("pub mod sim {\n");
     out.push_str(&sim_mod);
@@ -68,7 +88,19 @@ pub fn bundle_submission_with_options(
     out.push_str(&controller_mod);
     out.push_str("\n}\n");
 
-    write_baked_weights(&mut out, weights, options);
+    if options.use_rhea {
+        let rhea_mod = stitch_rhea()?;
+        out.push_str("pub mod rhea {\n");
+        out.push_str(&rhea_mod);
+        out.push_str("\n}\n");
+    }
+
+    write_baked_weights(&mut out, weights, options)?;
+    out.push_str(&strip_comments_and_compact(if options.use_rhea {
+        SUBMISSION_RHEA_RUNTIME_RS
+    } else {
+        SUBMISSION_REACTIVE_RUNTIME_RS
+    }));
     out.push_str(&strip_comments_and_compact(SUBMISSION_MAIN_RS));
 
     let char_count = out.chars().count();
@@ -154,17 +186,32 @@ fn stitch_controller() -> Result<String, ExportError> {
     Ok(lib)
 }
 
+fn stitch_rhea() -> Result<String, ExportError> {
+    let planner = rewrite_module(RHEA_PLANNER, "rhea", true);
+    let value = rewrite_module(RHEA_VALUE, "rhea", true);
+
+    let mut lib = strip_comments_and_compact(RHEA_LIB);
+    lib = inline_mod(&lib, "pub mod planner;", &planner, true)?;
+    lib = inline_mod(&lib, "pub mod value;", &value, true)?;
+    Ok(lib)
+}
+
 fn rewrite_module(src: &str, crate_mod: &str, rewrite_core_deps: bool) -> String {
     let mut s = src.replace("crate::", &format!("crate::{crate_mod}::"));
     if rewrite_core_deps {
         s = s
             .replace("use sim::", "use crate::sim::")
-            .replace("use anfis::", "use crate::anfis::");
+            .replace("use anfis::", "use crate::anfis::")
+            .replace("use controller::", "use crate::controller::")
+            .replace(" sim::", " crate::sim::");
     }
     strip_comments_and_compact(&s)
 }
 
 fn inject_sim_set_turn(physics_src: &str) -> Result<String, ExportError> {
+    if physics_src.contains("pub fn set_turn(") {
+        return Ok(physics_src.to_string());
+    }
     let anchor = "pub fn turn(&self) -> usize {";
     if !physics_src.contains(anchor) {
         return Err(ExportError::Bundler(
@@ -434,8 +481,8 @@ fn compact_whitespace_literal_safe(src: &str) -> String {
     let mut i = 0usize;
     let mut pending_ws = false;
 
-    let is_tight_left = |b: u8| matches!(b, b';' | b'{' | b'}' | b'(' | b'[' | b',');
-    let is_tight_right = |b: u8| matches!(b, b';' | b'{' | b'}' | b')' | b']' | b',');
+    let is_tight_left = |b: u8| matches!(b, b';' | b'{' | b'}' | b'(' | b'[' | b',' | b')' | b']');
+    let is_tight_right = |b: u8| matches!(b, b';' | b'{' | b'}' | b')' | b']' | b',' | b'(' | b'[');
 
     while i < n {
         if let Some(end) = skip_literal_at(bytes, i) {
@@ -506,7 +553,11 @@ fn try_char_literal_end(bytes: &[u8], start: usize) -> Option<usize> {
     }
 }
 
-fn write_baked_weights(out: &mut String, weights: &TrainedWeights, options: BundleOptions) {
+fn write_baked_weights(
+    out: &mut String,
+    weights: &TrainedWeights,
+    options: BundleOptions,
+) -> Result<(), ExportError> {
     let _ = writeln!(out, "const ALLOW_1V1_BOOST: bool = {};", options.allow_1v1_boost);
     let _ = writeln!(out, "const ALLOW_1V1_SHIELD: bool = {};", options.allow_1v1_shield);
     let _ = writeln!(
@@ -537,7 +588,116 @@ fn write_baked_weights(out: &mut String, weights: &TrainedWeights, options: Bund
             out.push_str("const BLOCKER_GENES: Option<&[f64]> = None;\n");
         }
     }
+
+    if options.use_rhea {
+        let _ = writeln!(out, "const RHEA_BUDGET_MS: u64 = {};", options.rhea_budget_ms);
+        let value_genes = weights
+            .value_genes
+            .clone()
+            .unwrap_or_else(rhea::ValueAnfis::default_prior_genes);
+        let _ = writeln!(out, "const VALUE_GENES: [f64; {}] = [", value_genes.len());
+        for (i, &g) in value_genes.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            let _ = write!(out, "{g:?}");
+        }
+        out.push_str("];\n");
+    }
+    Ok(())
 }
+
+const SUBMISSION_REACTIVE_RUNTIME_RS: &str = r#"
+type PlannerState = ();
+fn match_config_2v2() -> sim::MatchConfig {
+    sim::MatchConfig::default()
+}
+fn init_planner() -> Option<PlannerState> {
+    None
+}
+fn decide_2v2_turn(
+    _planner: &mut Option<PlannerState>,
+    team_ctrl: &mut controller::TeamController<
+        controller::AnfisController,
+        controller::AnfisController,
+    >,
+    state: &sim::SimState,
+) -> Vec<(usize, sim::PodCommand)> {
+    team_ctrl.decide_team(state)
+}
+fn decide_1v1_turn(
+    _planner: &mut Option<PlannerState>,
+    racer_ctrl: &controller::AnfisController,
+    _state: &sim::SimState,
+    obs: &controller::PodObservation<'_>,
+    _lap_known: bool,
+) -> sim::PodCommand {
+    racer_ctrl.decide(obs)
+}
+"#;
+
+const SUBMISSION_RHEA_RUNTIME_RS: &str = r#"
+type PlannerState = rhea::RheaPlanner<
+    controller::AnfisController,
+    controller::AnfisController,
+    controller::AnfisController,
+    controller::AnfisController,
+>;
+fn match_config_2v2() -> sim::MatchConfig {
+    sim::MatchConfig::legend_2v2()
+}
+fn init_planner() -> Option<PlannerState> {
+    let ctrl = build_anfis_controller();
+    let value_fn = rhea::ValueAnfis::from_genes(&VALUE_GENES).expect("valid VALUE_GENES");
+    let cfg = rhea::RheaConfig {
+        horizon: rhea::HORIZON,
+        population_size: 8,
+        budget: rhea::SearchBudget::TimeMillis(RHEA_BUDGET_MS),
+        seed: 1,
+        blind_lap1_single_cp: false,
+    };
+    Some(rhea::RheaPlanner::new(
+        ctrl.clone(),
+        ctrl.clone(),
+        ctrl.clone(),
+        ctrl,
+        value_fn,
+        cfg,
+    ))
+}
+fn decide_2v2_turn(
+    planner: &mut Option<PlannerState>,
+    team_ctrl: &mut controller::TeamController<
+        controller::AnfisController,
+        controller::AnfisController,
+    >,
+    state: &sim::SimState,
+) -> Vec<(usize, sim::PodCommand)> {
+    if let Some(p) = planner.as_mut() {
+        p.decide_team(state, 0)
+    } else {
+        team_ctrl.decide_team(state)
+    }
+}
+fn decide_1v1_turn(
+    planner: &mut Option<PlannerState>,
+    racer_ctrl: &controller::AnfisController,
+    state: &sim::SimState,
+    obs: &controller::PodObservation<'_>,
+    lap_known: bool,
+) -> sim::PodCommand {
+    if let Some(p) = planner.as_mut() {
+        p.set_blind_lap1_single_cp(!lap_known);
+        p.decide_team(state, 0)
+            .into_iter()
+            .next()
+            .map(|(_, c)| c)
+            .unwrap_or_else(|| racer_ctrl.decide(obs))
+    } else {
+        racer_ctrl.decide(obs)
+    }
+}
+"#;
 
 const SUBMISSION_MAIN_RS: &str = r#"
 use std::io::{self, BufRead, BufWriter, Write};
@@ -610,6 +770,8 @@ fn run_2v2_loop<R: BufRead, W: Write>(
 
     let track = sim::Track::new(checkpoints, laps);
     let mut team_ctrl = controller::TeamController::uniform(0, build_anfis_controller());
+    let match_cfg = match_config_2v2();
+    let mut rhea_planner = init_planner();
 
     let mut passed_cps = [0usize; 4];
     let mut prev_next_cp: Option<[usize; 4]> = None;
@@ -672,19 +834,26 @@ fn run_2v2_loop<R: BufRead, W: Write>(
         }
         prev_next_cp = Some(next_cps);
 
-        let mut sim_state = sim::SimState::from_pods(track.clone(), pods, sim::MatchConfig::default());
+        let mut sim_state = sim::SimState::from_pods(track.clone(), pods, match_cfg);
         sim_state.set_turn(turn);
-        let cmds = team_ctrl.decide_team(&sim_state);
+        let cmds = decide_2v2_turn(&mut rhea_planner, &mut team_ctrl, &sim_state);
 
-        for (pod_idx, cmd) in cmds {
-            if pod_idx < 2 {
-                let mut next_pod = sim_state.pods()[pod_idx].clone();
-                sim::SimState::rotate_and_thrust(&mut next_pod, &cmd);
-                my_angle_deg[pod_idx] = next_pod.angle_deg;
-                boost_used[pod_idx] = next_pod.boost_used;
-                shield_cooldown[pod_idx] = next_pod.shield_cooldown;
+        let mut any_boost = false;
+        for (pod_idx, cmd) in &cmds {
+            if *pod_idx < 2 {
+                let mut next_pod = sim_state.pods()[*pod_idx].clone();
+                sim::SimState::rotate_and_thrust_with_max(&mut next_pod, cmd, match_cfg.max_thrust);
+                my_angle_deg[*pod_idx] = next_pod.angle_deg;
+                boost_used[*pod_idx] = next_pod.boost_used;
+                shield_cooldown[*pod_idx] = next_pod.shield_cooldown;
+                if matches!(cmd.action, sim::Action::Boost) {
+                    any_boost = true;
+                }
             }
-            write_pod_command(writer, &cmd);
+            write_pod_command(writer, cmd);
+        }
+        if match_cfg.shared_team_boost && any_boost {
+            boost_used = [true; 2];
         }
         let _ = writer.flush();
         turn += 1;
@@ -698,6 +867,7 @@ fn run_1v1_loop<R: BufRead, W: Write>(
     first_line_nums: Vec<i32>,
 ) {
     let racer_ctrl = build_anfis_controller();
+    let mut rhea_planner = init_planner();
     let mut discovered_cps: Vec<sim::Vec2> = Vec::new();
     let mut lap_known = false;
     let mut prev_cp_idx: Option<usize> = None;
@@ -859,7 +1029,7 @@ fn run_1v1_loop<R: BufRead, W: Write>(
         sim_state.set_turn(turn);
 
         let obs = controller::PodObservation::new(&sim_state, 0, controller::Role::Racer);
-        let mut cmd = racer_ctrl.decide(&obs);
+        let mut cmd = decide_1v1_turn(&mut rhea_planner, &racer_ctrl, &sim_state, &obs, lap_known);
         // Gate 1v1 BOOST / SHIELD behind explicit flags so Wood 3/2/Bronze never reject commands.
         let is_wood3 = p1_nums.len() < 6 || has_opp_line == Some(false);
         if (is_wood3 || !ALLOW_1V1_BOOST) && matches!(cmd.action, sim::Action::Boost) {

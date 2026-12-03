@@ -8,5 +8,6 @@ sim = { path = "../sim" }
 anfis = { path = "../anfis" }
 controller = { path = "../controller" }
 baselines = { path = "../baselines" }
+rhea = { path = "../rhea" }
 rayon = "1.10"
 rand = "0.8"

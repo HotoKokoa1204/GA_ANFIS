@@ -5,7 +5,8 @@ use std::time::{Duration, Instant};
 
 use controller::{AnfisController, TeamController};
 use export::{
-    bundle_submission, default_trained_weights, load_checkpoint_json, MAX_CODINGAME_SOURCE_CHARS,
+    bundle_submission, bundle_submission_with_options, default_trained_weights,
+    load_checkpoint_json, parse_value_checkpoint_json, BundleOptions, MAX_CODINGAME_SOURCE_CHARS,
 };
 use sim::{
     generate_training_tracks, Action, MatchConfig, MatchStatus, PodCommand, PodState, SimState,
@@ -48,6 +49,10 @@ fn compile_submission(source: &str, tag: &str) -> (std::path::PathBuf, std::path
 }
 
 fn parse_submission_line(line: &str) -> PodCommand {
+    parse_submission_line_with_max(line, 100)
+}
+
+fn parse_submission_line_with_max(line: &str, max_thrust: i32) -> PodCommand {
     let parts: Vec<&str> = line.split_whitespace().collect();
     assert_eq!(
         parts.len(),
@@ -68,8 +73,8 @@ fn parse_submission_line(line: &str) -> PodCommand {
                 .parse::<i32>()
                 .unwrap_or_else(|e| panic!("invalid thrust/action '{raw}': {e}"));
             assert!(
-                (0..=100).contains(&t),
-                "thrust out of [0, 100]: {t}"
+                (0..=max_thrust).contains(&t),
+                "thrust out of [0, {max_thrust}]: {t}"
             );
             Action::Thrust(t)
         }
@@ -101,8 +106,8 @@ fn bundled_submission_compiles_with_standalone_rustc_and_fits_100k_char_limit() 
 
     let char_count = source.chars().count();
     assert!(
-        char_count < 75_000,
-        "compacted exported source must leave generous RHEA headroom (< 75,000 chars), got {char_count}"
+        char_count < 80_000,
+        "compacted non-RHEA exported source must leave generous RHEA headroom (< 80,000 chars), got {char_count}"
     );
     assert!(
         char_count < MAX_CODINGAME_SOURCE_CHARS,
@@ -630,5 +635,132 @@ fn wood3_single_line_per_turn_responds_immediately_without_timeout() {
     }
     drop(child_in);
     assert!(child.wait().unwrap().success());
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn rhea_bundle_compiles_under_100k_uses_legend_200_thrust_and_meets_latency() {
+    let sample_json = format!(
+        "{{\"model\": \"rhea-value-anfis\", \"seed\": 1, \"evaluations\": 10, \"fitness\": -50.0, \"value_genes\": [{}]}}",
+        vec!["0.0"; rhea::ValueAnfis::GENE_COUNT].join(", ")
+    );
+    let parsed_vg = parse_value_checkpoint_json(&sample_json).expect("parse value checkpoint");
+    let weights = default_trained_weights()
+        .with_value_genes(parsed_vg)
+        .expect("attach 93 value genes");
+
+    let src = bundle_submission_with_options(
+        &weights,
+        BundleOptions {
+            allow_1v1_boost: true,
+            allow_1v1_shield: true,
+            use_rhea: true,
+            rhea_budget_ms: 20,
+        },
+    )
+    .expect("bundle RHEA submission");
+
+    let chars = src.chars().count();
+    assert!(
+        chars < MAX_CODINGAME_SOURCE_CHARS,
+        "RHEA submission {chars} chars exceeds {MAX_CODINGAME_SOURCE_CHARS}"
+    );
+
+    let (dir, bin) = compile_submission(&src, "rhea_legend");
+
+    // 1. Test Legend 2v2 loop (thrust <= 200, shared team BOOST <= 1, latency < 75 ms).
+    let mut child = Command::new(&bin)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("spawn rhea binary");
+    let mut child_in = child.stdin.take().unwrap();
+    let mut reader = BufReader::new(child.stdout.take().unwrap());
+
+    child_in
+        .write_all(b"3\n4\n10000 4500\n13000 7500\n5000 7000\n3000 2500\n")
+        .unwrap();
+    child_in.flush().unwrap();
+
+    let mut total_boosts = 0usize;
+    let mut saw_high_thrust = false;
+    for turn in 0..5 {
+        let mut sim_turn = String::new();
+        let x0 = 3000 + turn * 300;
+        let x1 = 3000 + turn * 250;
+        sim_turn.push_str(&format!("{x0} 4200 300 0 0 0\n"));
+        sim_turn.push_str(&format!("{x1} 4800 250 0 0 0\n"));
+        sim_turn.push_str(&format!("{x0} 3600 200 0 0 0\n"));
+        sim_turn.push_str(&format!("{x1} 5400 200 0 0 0\n"));
+
+        let t0 = Instant::now();
+        child_in.write_all(sim_turn.as_bytes()).unwrap();
+        child_in.flush().unwrap();
+
+        let mut l0 = String::new();
+        let mut l1 = String::new();
+        reader.read_line(&mut l0).unwrap();
+        reader.read_line(&mut l1).unwrap();
+        let elapsed = t0.elapsed();
+        if turn > 0 {
+            assert!(
+                elapsed < Duration::from_millis(75),
+                "RHEA turn {turn} latency {:?} exceeded 75ms budget",
+                elapsed
+            );
+        }
+
+        for cmd in [
+            parse_submission_line_with_max(l0.trim(), 200),
+            parse_submission_line_with_max(l1.trim(), 200),
+        ] {
+            match cmd.action {
+                Action::Thrust(t) => {
+                    assert!((0..=200).contains(&t), "invalid Legend thrust {t}");
+                    if t > 100 {
+                        saw_high_thrust = true;
+                    }
+                }
+                Action::Boost => {
+                    total_boosts += 1;
+                }
+                Action::Shield => {}
+            }
+        }
+    }
+    drop(child_in);
+    assert!(child.wait().unwrap().success());
+    assert!(
+        total_boosts <= 1,
+        "shared team BOOST violated in Legend RHEA: emitted {total_boosts} boosts"
+    );
+    assert!(
+        saw_high_thrust || total_boosts == 1,
+        "expected Legend 200 thrust or BOOST on open straight"
+    );
+
+    // 2. Test 1v1 blind Lap 1 mode (thrust never exceeds 100).
+    let mut child_1v1 = Command::new(&bin)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("spawn rhea 1v1 binary");
+    {
+        let mut sin = child_1v1.stdin.take().unwrap();
+        sin.write_all(
+            b"3000 4500 10000 4500 5000 0\n3000 5200\n\
+              3500 4500 10000 4500 4500 0\n3400 5200\n",
+        )
+        .unwrap();
+    }
+    let out_1v1 = child_1v1.wait_with_output().unwrap();
+    assert!(out_1v1.status.success());
+    for line in String::from_utf8_lossy(&out_1v1.stdout).lines() {
+        let cmd = parse_submission_line(line.trim());
+        if let Action::Thrust(t) = cmd.action {
+            assert!((0..=100).contains(&t), "1v1 thrust {t} exceeded 100");
+        }
+    }
+
     let _ = fs::remove_dir_all(&dir);
 }

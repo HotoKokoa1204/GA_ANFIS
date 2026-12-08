@@ -1,6 +1,8 @@
 /target
 **/*.rs.bk
 *.pdb
+*.pyc
+__pycache__/
 artifacts/
 outputs/
 .worktrees/
